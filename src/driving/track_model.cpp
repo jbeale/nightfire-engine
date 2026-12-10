@@ -1272,7 +1272,8 @@ SceneMesh build_bound_vehicle_body(const CarpFile& carp, std::span<const Vehicle
                                         {transform[4], transform[5], transform[6]}),
                                   {transform[8], transform[9], transform[10]}) < 0.0f;
         for (const MeshBatch& source : part->mesh.batches) {
-            if (source.shape == "dmng") continue;
+            // "dmng" and "drkg" are the damage textures (crumpled panel, shattered glass): not on an intact car.
+            if (source.shape == "dmng" || source.shape == "drkg") continue;
             MeshBatch& batch = body.batches.emplace_back(source);
             if (source.finish == VehicleFinish::Glass)
                 batch.reflection_normal = transform_point(transform, source.reflection_normal) -

@@ -66,81 +66,12 @@ int record_index(const std::string& text, int stride) {
 
 }  // namespace
 
-Vec3 ParisIntro::Route::point(float along) const {
-    const auto upper = std::ranges::upper_bound(distances, along);
-    const auto k = std::clamp<std::size_t>(std::size_t(upper - distances.begin()), 1, points.size() - 1);
-    const float ratio = std::clamp((along - distances[k - 1]) / (distances[k] - distances[k - 1]), 0.0f, 1.0f);
-    return points[k - 1] + (points[k] - points[k - 1]) * ratio;
-}
-
-float ParisIntro::Route::speed(float along) const {
-    const auto upper = std::ranges::upper_bound(distances, along);
-    return speeds[std::clamp<std::size_t>(std::size_t(upper - distances.begin()), 1, points.size() - 1) - 1];
-}
-
-float ParisIntro::Route::project(const Vec3& p, float* side, float* off) const {
-    float best = 1e30f, along = 0, right = 0;
-    for (std::size_t i = 0; i + 1 < points.size(); ++i) {
-        const Vec3 span = points[i + 1] - points[i];
-        const float t = std::clamp(dot(p - points[i], span) / dot(span, span), 0.0f, 1.0f);
-        const Vec3 away = p - (points[i] + span * t);
-        // Height counts double: the upper street runs beside the quay.
-        const float d = away[0] * away[0] + 4.0f * away[1] * away[1] + away[2] * away[2];
-        if (d >= best) continue;
-        best = d;
-        along = distances[i] + (distances[i + 1] - distances[i]) * t;
-        const Vec3 forward = unit(flat(span));
-        right = dot(flat(away), Vec3{forward[2], 0, -forward[0]});
-    }
-    if (side) *side = right;
-    if (off) *off = std::sqrt(best);
-    return along;
-}
-
 ParisIntro::ParisIntro(const CarpFile& carp, const MissionData& data, const TrackCollision& collision, Vec3 front_wheel,
                        int difficulty)
     : script_(carp), scene_(carp, [](const AiElement&) { return false; }), collision_(collision),
       front_wheel_(front_wheel) {
-    // The roads the cars drive. A road segment (`rs`) joins two `rn` nodes (word +12: low half, high half),
-    // which `data.route` holds in order; segments with flag 0x8 (+80) carry a route tag (byte +90) and the
-    // speed recorded for them (+76). A tag's segments fall into separate runs (the quay, the street down to
-    // the building site, the site's ramp), so each run is kept as its own route.
-    {
-        struct Segment { std::size_t a, b; float speed; };
-        std::map<int, std::vector<Segment>> tagged;
-        for (const CarpEntry* entry : carp.find("rs")) {
-            const Bytes bytes = carp.payload(*entry, entry->size ? entry->size : 100);
-            if (bytes.size() < 92 || !(load<std::uint32_t>(bytes, 80) & 8)) continue;
-            const auto nodes = load<std::uint32_t>(bytes, 12);
-            const std::size_t from = nodes & 0xffff, to = nodes >> 16;
-            if (from < data.route.size() && to < data.route.size())
-                tagged[load<std::uint8_t>(bytes, 90)].push_back({from, to, load<float>(bytes, 76)});
-        }
-        for (const auto& [id, segments] : tagged) {
-            std::map<std::size_t, const Segment*> leaving;
-            std::vector<bool> entered(data.route.size(), false);
-            for (const Segment& segment : segments) leaving[segment.a] = &segment, entered[segment.b] = true;
-            for (const Segment& first : segments) {
-                if (entered[first.a]) continue;
-                Route route;
-                route.id = id;
-                route.points.push_back(data.route[first.a]);
-                route.distances.push_back(0);
-                for (const Segment* at = &first; at && route.points.size() <= segments.size();) {
-                    const float step = length(data.route[at->b] - route.points.back());
-                    if (step > 0.01f) {
-                        route.points.push_back(data.route[at->b]);
-                        route.distances.push_back(route.distances.back() + step);
-                        route.speeds.push_back(at->speed);
-                    }
-                    const auto next = leaving.find(at->b);
-                    at = next == leaving.end() ? nullptr : next->second;
-                }
-                if (route.points.size() >= 2) routes_.push_back(std::move(route));
-            }
-        }
-        if (routes_.empty()) throw FormatError("Paris ride roads missing");
-    }
+    routes_ = load_tagged_routes(carp, data.route);
+    if (routes_.empty()) throw FormatError("Paris ride roads missing");
 
     for (const CarpEntry* entry : carp.find("Cams")) {
         const Bytes bytes = carp.payload(*entry, entry->size);
@@ -227,9 +158,11 @@ void ParisIntro::place(Car& car) {
     // Route nodes sit a chassis height above the road. The road under each axle gives height and pitch;
     // where the lane offset would leave the deck (the quay is narrow against the canal) the car closes in.
     const auto road_under = [&](const Vec3& p, float& height) {
+        // The route runs straight from node to node, and on a ramp with a node at each end that line is as
+        // much as two units under the ramp's surface: the road is looked for from well above the line.
         GroundHit ground;
-        if (!collision_.ground_below(p + Vec3{0, 1.8f, 0}, ground) || ground.surface == Surface::Water ||
-            std::abs(ground.point[1] + kChassis - p[1]) > 1.6f) return false;
+        if (!collision_.ground_below(p + Vec3{0, 4.0f, 0}, ground) || ground.surface == Surface::Water ||
+            std::abs(ground.point[1] + kChassis - p[1]) > 3.4f) return false;
         height = ground.point[1];
         return true;
     };
@@ -373,8 +306,10 @@ void ParisIntro::move(Car& car, float dt) {
     }
     car.speed += std::clamp(wanted - car.speed, -14.0f * dt, 10.0f * dt);
     if (car.route >= 0 && car.speed > 0) {
-        // A car that starts beside the road (parked, or set down by a spline) closes in on its lane.
-        car.lane += std::clamp(std::clamp(car.lane, -2.2f, 2.2f) - car.lane, -3.0f * dt, 3.0f * dt);
+        // A car that starts beside its road (parked, or set down there by a command or a spline) steers back
+        // onto it. The route is a recorded drive, so its line is the car's own; held at the offset it was set
+        // down with, a car rides the quay's edge over the river and through the wall of the ramp up from it.
+        if (!car.blown) car.lane += std::clamp(-car.lane, -2.5f * dt, 2.5f * dt);
         car.along += car.speed * dt;
         place(car);
         if (car.blown) {
@@ -512,6 +447,10 @@ void ParisIntro::view() {
 
 ParisIntro::Result ParisIntro::tick(const PadState& pad, std::vector<SoundEvent>& sfx) {
     if (!active()) return result_;
+    if (handoff_ticks_ > 0) {
+        if (--handoff_ticks_ == 0) result_ = Result::Complete;
+        return result_;
+    }
     sfx_ = &sfx;
     input_.push(pad);
     if (seconds_ == 0.0f) {
@@ -694,8 +633,8 @@ void ParisIntro::event(const ScriptEvent& event, bool) {
     } else if (name == "EPlayerLose") {
         failed_ = true;
     } else if (name == "ECustomTransition") {
-        // The ride's last list: the transition into the car chase.
-        result_ = Result::Complete;
+        // The ride's last list: the transition into the car chase, after the movie.
+        handoff_ticks_ = 2;
     } else if (name == "EPlaySoundPos") {
         const ScriptArg* sound = arg(2, Kind::Text);
         const auto at = place(0);

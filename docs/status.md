@@ -2671,6 +2671,56 @@ Goal: another driving mission should run on the script without a hand-built host
   299 s and the loss at 303 s; an idle car at the start is shot dead by the two pursuers at 209 s. From the
   helicopter start the hand-over also starts the script. Nothing here was played by hand.
 
+### Paris Prelude: the chase's cast on its script commands
+
+- **The cast** is small: elements 2 and 24 at the start (commands 4 and 3: pursuit of the player down the
+  two lanes of the first street, limit 35); the roadblock truck 21 and decoy van 22 (command 60, route 1);
+  the ambush across the arcade's exit, elements 15, 18 and 19 standing (command 58) until trigger 600 sends
+  15 off pacing the player (command 48, route 6); decoy van 20 (commands 59 and 55, route 2); element 0
+  with the bazooka (commands 56 and 18, route 1), woken and later killed by triggers that AI cars cross;
+  and the bomb van, element 1.
+- **In the port** each keeps its `AiDriver` (a simulated car that collides and shoots) and is steered by
+  its command: `paris_order` reads the AICo record (navigation, attack mode, limit, minimum distance,
+  scaler, teleport, start speed), `paris_route_target` keeps a point ahead on the tagged route the command
+  names (`tagged_route.hpp`, shared with the ride) and `paris_order_speed` gives the attack mode's speed as
+  in the ride. Limits are applied as read here. A pursuit command with no route runs the port's road graph
+  at the attack mode's speed. Ordered cars run however far off they are. Before, every car followed the
+  port's lane graph at 17 or 12 units a second.
+- **The bomb van** takes command 0 from its start and command 1 (trigger 688, where it joins the player's
+  road past the bridge): it paces the player, 0.8 of the player's speed while ahead and clear, 1.1 once the
+  player is within 10 units or past it, between 10 and 48. That is what makes it catchable; the bound the
+  port had added to command 0 is gone.
+- **The two-wheel gadget.** Special weapon 18 with `EGadgetOn(1)` at trigger 678 is the two-wheel gadget,
+  not missiles as first read: the rule that follows waits on the player's property "3WHEELS" (the 8-byte
+  property names are also "BLOWOUT" and "EMPTY"), slows time to 0.55 while it holds, and triggers 574 and
+  680 at the arcade's end turn it off (`ETwoWheelsOff`). In the port the gadget button sets the state, the
+  car is drawn rolled 50 degrees onto its right wheels, and standing cars do not stop it. The car's own
+  physics stay level: the original tips the simulated car.
+- **The bridge.** `EFireTriggerSpeedCondition` is handled: above 50 at the ramp arms trigger 657 on the far
+  side. Triggers 564 and 586, which would lose the mission for a slow car, are never enabled by any list,
+  so the shipped script does not fail a short jump. The crossing itself is still the port's staged arc.
+- **The movie between the halves.** `ParisIntro::at_handoff` is true for two ticks at `ECustomTransition`,
+  which is where the app plays `paris2.mpc`. Not seen playing: the headless runs do not take that path.
+- **Traced** from placed starts: elements 2 and 24 hold their lanes at 34 units a second; 15, 18 and 19
+  stand until 15 is sent off on route 6; van 22 takes route 1 with the truck standing; the tile and the
+  lean come on with the gadget and go off at trigger 680. Not traced: van 20, element 0, a full drive.
+
+### Paris Prelude: ride cars off their road (after play)
+
+- **Dominique's car over the river.** A car set down beside its route (by a command's teleport or at a
+  spline's end) kept that sideways offset, capped at 2.2 units. The first cutaway sets Dominique down 2.4
+  to the right of her recorded line, so from there she rode the quay's coping with the car hanging over
+  the canal, and went up the ramp from the quay through its side wall. Cars now steer back onto the route
+  line at 2.5 units a second; only a car with a blown tyre keeps its slew to the kerb. The port's rule,
+  not a decoded one: the original's road AI was not read for this.
+- **Cars under the ramps.** The route is straight from node to node, and a ramp has a node at each end,
+  so the line runs as much as two units under the ramp's surface; the road was looked for from 1.8 above
+  the line and not found, and the car was left on the line itself (element 17 coming down to the quay,
+  the van leaving it). The road is now looked for from 4 above and taken within 3.4 of the line.
+- **Checked** over a full traced ride, each car's four corners every tenth of a second: none off the road
+  except element 6 on the crane's ramp (an animated prop with no collision) and element 13 for half a
+  second while it comes in from 6.7 units off its line after a cutaway.
+
 ### Paris Prelude: chase fixes after play
 
 - **The bridge jump flew tail first.** `tick_paris_bridge` built the car's right axis as forward x up, the
@@ -2681,19 +2731,22 @@ Goal: another driving mission should run on the script without a hand-built host
 - **The bomb van** (element 1) is activated by trigger 666 at (-1143, -1324), one block before the bridge,
   and drives route tag 0 from node 304: it joins the player's road just past the bridge landing. It now
   takes its command's pace (0: attack mode 15, minimum distance 15, limit 60) from the speeds recorded on
-  that road (45, 35 at the join, 60 along the quays), banded to the player as `DoAttackMode` does. Before
-  it cruised at 14.5 units a second. The port's bound: beyond twice the minimum distance it goes no faster
-  than nine tenths of the player, or it would leave for good. It is not moved during the staged jump.
+  that road, banded to the player as `DoAttackMode` does (see the section above for its second
+  command). Before it cruised at 14.5 units a second. It is not moved during the staged jump.
 - **The Q gadget tile.** `EGadgetOn(gadget, seconds)` (HUD 0x244f48) brings a gadget's tile out from the
   iris over half a second, flashes it twice and keeps it for the seconds given. The tiles are in the
   driving HUD GAL's button library (`turb`, `2whl`, `Twrm`, `qemp`, `smok`: 71 by 49 texels from (91, 0)).
-  Gadget 0 comes with the smoke, 1 with weapon 18, 2 with the EMP, 3 with the boost. Where the tile rests
-  and the tile for gadget 1 (`Twrm`) are the port's choice.
+  Gadget 0 comes with the smoke, 1 with the two-wheel gadget, 2 with the EMP, 3 with the boost. Where the
+  tile rests is the port's choice.
 - **Pulling away threw the car forward.** Spinning rear wheels are driven `WS_ACCEL` (30) times as hard, on
   full lock at low speed and whenever the throttle opens while the car rolls backwards; unbounded this took
   the car from rest to 50 km/h in two ticks. `add_wheel_forces` now bounds that drive by the tyre's
   friction limit, as it already bounds the sideways force. Whether the original bounds it is not read; this
   is in the shared `Vehicle`, so it holds for every car mission.
+- **An overturned car** is set back at its last good spot (upright on three wheels) after 1.1 s on its
+  roof or side below 5.5 units a second, as on the island. The port's: the original's handling of an
+  overturned car is not read (its `EPlayerLose` trace names a "prevent flip over" flag). Before, only
+  falling into the river reset the car, and the last good spot could be taken while it was on its side.
 - **Traced:** from (-1143, -1400) the car takes the jump nose first and lands at 105 km/h facing down the
   street; the van is 14 units ahead at the landing and then holds 15 to 25 ahead of a car at 30 to 40
   units a second; reverse then throttle goes from -5 to +1.5 units a second in ten ticks. Not played.
@@ -2716,8 +2769,11 @@ Goal: another driving mission should run on the script without a hand-built host
   markers with no radius take no slot. Checked in stills only, not in motion.
 - **Henchmen's saloons with the bonnet open.** `Mission::car_model` drew part 0 alone, the shell; bonnet,
   boot lid and glass are separate bound parts. All bound parts that are not wheels are now assembled in
-  part 0's frame; part 8 (shattered glass) is left out on MIS01, which is inferred beyond the saloon and
-  the blue hatchback. The same branch serves Enemies Vanquished and the island henchman, not looked at.
+  part 0's frame. The damage states are batches of their own textures, `dmng` (crumpled panel) and `drkg`
+  (shattered glass with a hole, 128x64 like `dmng`), and `build_bound_vehicle_body` leaves both out. An
+  earlier reading had this backwards: it kept the `drkg` part as the glass and left out part 8, the intact
+  glass, so every Paris saloon drove with smashed windows. The boot lid (bind slot 6) is modelled shut:
+  its profile meets the shell's. The same branch serves Enemies Vanquished and the island henchman.
 - **Side effects elsewhere:** Alpine Escape's garage shutter and door frame draw darker and lamp posts now
   hide their glares; the underwater level's glow strips draw opaque; the island levels show more glares.
 - **Not settled:** the bridge is a 65-unit stub ending over the river, which is what the placement table

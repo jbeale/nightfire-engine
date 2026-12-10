@@ -292,6 +292,8 @@ void Mission::event(const ScriptEvent& event, bool) {
 // SRuleProperty: the one property this script asks about is "SMOK" == "ED" on a police car, true once the
 // player's smoke has blinded it.
 bool Mission::target_property(int kind, int ai_element, std::uint32_t property, std::int32_t value) {
+    // "3WHEELS" on the player: the car is up on two wheels.
+    if (kind == 0 && property == 0x45485733) return paris_two_wheels_;
     if (kind != 4 || property != 0x4b4f4d53 || value != 0x4445) return false;
     const auto actor = std::ranges::find(ai_, ai_element, &AiCar::roster_slot);
     return actor != ai_.end() && actor->smoke_evaded;

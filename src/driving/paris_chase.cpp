@@ -181,6 +181,9 @@ void Mission::update_paris_pursuit_routes(const Vec3& player) {
 }
 
 TrafficTarget Mission::paris_lane_target(AiCar& actor, const Vec3& player) {
+    // A car the script has put on a tagged route, or told to stand.
+    if (actor.order_nav == 2 && actor.order_route >= 0) return paris_route_target(actor);
+    if (actor.order_nav == 1) return {actor.driver->position(), actor.driver->forward(), 0.0f, true};
     Vec3 position = actor.driver->position();
     const Vec3 forward = actor.driver->forward();
     const bool pursuing = actor.driver->role() == AiRole::Pursuer;
@@ -246,7 +249,8 @@ TrafficTarget Mission::paris_lane_target(AiCar& actor, const Vec3& player) {
     const float preview = 5.8f + std::abs(actor.driver->speed()) * 0.32f;
     Vec3 target = center + (lane->end - lane->start) * (std::min(remaining, preview) / lane->length);
     Vec3 heading = lane->heading;
-    float speed = pursuing ? 17.0f : 12.0f;
+    // A pursuit order runs the road graph at its attack mode's speed; without an order, the port's pace.
+    float speed = actor.order_nav == 3 ? paris_order_speed(actor, 30.0f) : pursuing ? 17.0f : 12.0f;
     if (next >= 0 && remaining < preview) {
         const auto& outgoing = paris_lanes_[std::size_t(next)];
         const float to_next = preview - remaining;
@@ -339,34 +343,35 @@ void Mission::launch_paris_van(std::size_t route_node) {
     }
 }
 
-// The bomb van on its last road (route tag 0, nodes 304 on). Its command (0: attack mode 15, minimum
-// distance 15, limit 60) drives the speed recorded on the road, banded to the player the way
-// AIGroundVehicle::DoAttackMode (0x12e808) does it: 1.1 of the player's speed while the player is ahead or
-// inside the minimum distance, 0.85 of the road's out to twice that, 0.75 beyond. The recorded speeds are 45
-// from its start, 35 where it joins the player's road just past the bridge and 60 along the quays.
-//
-// One bound is the port's: beyond twice the minimum distance the van also goes no faster than nine tenths
-// of the player. At 0.75 of 60 it would leave the port's car behind for good and be found parked at the end
-// of its road.
+// The bomb van on its last road (route tag 0, nodes 304 on), at the pace of its commands as
+// AIGroundVehicle::DoAttackMode (0x12e808) sets it. Command 0 from its start: the speed recorded on the road
+// (45, then 35 where it joins the player's road just past the bridge), banded to the player (1.1 of the
+// player's speed while the player is ahead or within 15 units, 0.85 of the road's out to 30, 0.75 beyond).
+// Trigger 688 at the join gives it command 1: it paces the player, 1.1 of the player's speed while the player
+// is ahead or within 10 units and 0.8 of it otherwise, never under 10 or over 48.
 void Mission::tick_paris_van(AiCar& van) {
     std::size_t& index = paris_van_route_;
     constexpr std::size_t end = std::size(kVanRoad) - 1;
     const auto point = [&](std::size_t i) { return data_.route[kVanRoad[i]]; };
     index = std::min(index, end - 1);
-    constexpr float kLimit = 60.0f, kReach = 15.0f;
     const Vec3 start = point(index), goal = point(index + 1);
     Vec3 heading = goal - start;
     heading[1] = 0.0f;
     heading = vnormalized(heading);
-    const float base = index < 4 ? 45.0f : index < 7 ? 35.0f : 60.0f;
     Vec3 to = session_.player_position() - van.driver->position();
     to[1] = 0;
     const float distance = length(to), pace = session_.player_speed();
     const bool player_ahead = dot(heading, to) >= 0.0f;
-    float want = distance < kReach || player_ahead ? std::max(base, 1.1f * pace)
-               : distance >= 2.0f * kReach ? std::min(0.75f * base, std::max(0.9f * pace, 12.0f))
-               : std::max(0.85f * base, 0.85f * pace);
-    want = std::min(want, kLimit);
+    float want;
+    if (index < 3) {
+        const float base = 45.0f;
+        want = distance < 15.0f || player_ahead ? std::max(base, 1.1f * pace)
+             : distance >= 30.0f ? 0.75f * base : std::max(0.85f * base, 0.85f * pace);
+        want = std::min(want, 60.0f);
+    } else {
+        want = std::max(10.0f, distance < 10.0f || player_ahead ? 1.1f * pace : 0.8f * pace);
+        want = std::min(want, 48.0f);
+    }
     if (paris_van_disabled_at_ >= 0) want = 0;
     paris_van_speed_ += std::clamp(want - paris_van_speed_, -10.0f / kTicksPerSecond, 12.0f / kTicksPerSecond);
     const float speed = paris_van_speed_;
@@ -413,13 +418,25 @@ void Mission::tick_paris_chase(const Vec3& previous) {
         return true;
     });
 
-    if (pos[1] > -12.0f && session_.vehicle().wheels_in_contact() > 1) {
+    paris_two_wheel_lean_ += std::clamp((paris_two_wheels_ ? 1.0f : 0.0f) - paris_two_wheel_lean_, -3.0f * kTickDt,
+                                        3.0f * kTickDt);
+    // The last good spot: upright on at least three wheels, not on the way into the river.
+    const float upright = session_.vehicle().body().axes().up[1];
+    if (pos[1] > -12.0f && upright > 0.72f && session_.vehicle().wheels_in_contact() >= 3) {
         paris_supported_position_ = pos;
         const Vec3 fwd = session_.player_forward();
         paris_supported_yaw_ = std::atan2(fwd[0], fwd[2]);
     }
-    if (pos[1] < -27.0f)
+    // On its roof or side and going nowhere for a second: set it back there. This is the port's (as on the
+    // island); what the original does with an overturned car is not read. Its EPlayerLose trace names a
+    // "prevent flip over" flag, so it may never let the car go over.
+    const bool overturned = upright < 0.22f && session_.player_speed() < 5.5f;
+    paris_rollover_time_ = overturned ? paris_rollover_time_ + kTickDt : 0.0f;
+    if (pos[1] < -27.0f || paris_rollover_time_ > 1.1f) {
         session_.place_at_start(paris_supported_position_, paris_supported_yaw_);
+        if (paris_rollover_time_ > 1.1f) message("Vehicle recovered", 2.0f);
+        paris_rollover_time_ = 0.0f;
+    }
 
     // The bridge's authored ramps are at either end of BridgeJump2J. The
     // intermediate deck moves, so hold the original approach line and rejoin

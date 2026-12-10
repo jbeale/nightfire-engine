@@ -499,9 +499,8 @@ int Mission::car_model(const std::string& car) {
             std::vector<int> left_out;
             for (const VehiclePart& p : parts)
                 if (p.id != 0 && is_wheel_part(p.mesh, true)) left_out.push_back(p.id);
-            // Part 8 of the Paris cars is the shattered glass, drawn over the panes of part 2 when left in.
-            // (Seen on the saloon and the blue hatchback; inferred for the rest of MIS01.)
-            if (level_.desc().viv == "MIS01") left_out.push_back(8);
+            // The shattered glass and crumpled panels are batches of their own textures ("drkg", "dmng"), which
+            // build_bound_vehicle_body leaves out; every remaining part belongs to the intact car.
             const auto shell = std::ranges::find(parts, 0, &VehiclePart::id);
             const CarpEntry* table = carp.find("in", 0);
             SceneMesh assembled = build_bound_vehicle_body(carp, parts, 0x40, left_out);
@@ -1908,7 +1907,9 @@ void Mission::tick_player(const PadState& pad) {
             }
         }
     }
-    if (fire_pad_.pressed(kPadL1)) {
+    if (fire_pad_.pressed(kPadL1) && paris_two_wheels_ready_ && !paris_two_wheels_) {
+        paris_two_wheels_ = true;
+    } else if (fire_pad_.pressed(kPadL1)) {
         // Q assigns the EMP to the gadget control once Bond reaches the quay.
         for (GadgetKind g : {GadgetKind::Smoke, GadgetKind::Oil, GadgetKind::Emp, GadgetKind::Shield,
                              GadgetKind::Mine, GadgetKind::Boost}) {
@@ -2005,7 +2006,9 @@ void Mission::tick_ai(float now) {
         // Dormant until the player enters wake range (per-spawn AIEl wake). Helis stage
         // from their spawns the same way: scripted waves join as the player advances.
         const bool island_flight_pass = island && a.roster_slot >= 10 && a.roster_slot <= 12;
-        if (!island_flight_pass && !a.driver->awake(pp)) {
+        // A Paris car under a script order runs wherever it is: the script put it on stage.
+        const bool ordered = paris_chase_ && script_ && a.order_nav != 0;
+        if (!island_flight_pass && !ordered && !a.driver->awake(pp)) {
             ++n;
             continue;
         }
@@ -2146,6 +2149,8 @@ void Mission::resolve_vanquish_car_contacts() {
     Vehicle& player = session_.vehicle();
     for (AiCar& actor : ai_) {
         if (!is_car(actor)) continue;
+        // On two wheels the car is half as wide: it passes between the cars standing across the alley.
+        if (paris_two_wheels_ && fixed(actor)) continue;
         const float share = fixed(actor) ? 1.0f : 0.65f;
         const float closing = resolve(player, actor.driver->vehicle(), share, 1.0f - share);
         if (closing > 2.0f && ram_cooldown_ <= 0.0f) {

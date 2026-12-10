@@ -2060,7 +2060,7 @@ struct DriveSessionApp::Impl {
             // EGadgetOn (HUD 0x244f48 and the draw after it): the gadget's tile comes out from the iris over
             // half a second, flashes twice and stays for the event's seconds. Where it comes to rest is the
             // port's.
-            constexpr float tile_y[] = {196, 98, 147, 0, 49};   // smoke, tracker, EMP, turbo, two wheels
+            constexpr float tile_y[] = {196, 49, 147, 0, 98};   // smoke, two wheels, EMP, turbo, tracker
             const float out = std::min(age / 0.5f, 1.0f), ease = out * out * (3.0f - 2.0f * out);
             const float left = (ui::kScreenW - ui.canvas_width()) * 0.5f;
             const float x = left + 30.0f + 94.0f * ease, y = 352.0f - 8.0f * ease;
@@ -2432,7 +2432,9 @@ struct DriveSessionApp::Impl {
             if (mission->island_flight() && mission->island_finale_cinematic())
                 if (const auto pose = mission->island_finale_player_pose()) renderer->draw(body_handle, vp, *pose);
         } else if (!mission->descent_hide_player()) {
-            renderer->draw(riding ? gunner_body_handle : body_handle, vp, mission->session().body_matrix(),
+            const auto lift = mission->paris_two_wheel_lift();
+            renderer->draw(riding ? gunner_body_handle : body_handle, vp,
+                           lift ? mul(*lift, mission->session().body_matrix()) : mission->session().body_matrix(),
                            true, riding ? 0.92f : 0.0f);
             for (std::size_t i = 0; i < sub_part_handles.size(); ++i)
                 renderer->draw(sub_part_handles[i], vp, mission->session().sub_part_matrix(i));
@@ -2675,7 +2677,11 @@ struct DriveSessionApp::Impl {
             }
         }
         if (!paris_intro && !mission->island_finale())
-            for (int i = 0; i < 4; ++i) renderer->draw(wheel_handles[i], vp, mission->session().wheel_matrix(i));
+            for (int i = 0; i < 4; ++i) {
+                const auto lift = mission->paris_two_wheel_lift();
+                const Mat4 wheel = mission->session().wheel_matrix(i);
+                renderer->draw(wheel_handles[i], vp, lift ? mul(*lift, wheel) : wheel);
+            }
         for (std::size_t i = 0; i < mission->ai().size() && i < ai_handles.size(); ++i) {
             const driving_app::AiCar& a = mission->ai()[i];
             if (paris_intro) {

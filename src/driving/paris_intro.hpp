@@ -8,6 +8,7 @@
 #include "driving/mission_data.hpp"
 #include "driving/script_runtime.hpp"
 #include "driving/script_scene.hpp"
+#include "driving/tagged_route.hpp"
 #include "game/input.hpp"
 
 namespace nf::driving {
@@ -49,7 +50,9 @@ public:
     bool auto_aim() const { return aiming() && locked(); }
     bool fire_prompt() const { return aiming() && prompt_seconds_ > 0 && ammo_ > 0; }
     bool show_rifle() const { return sniper_view_ && !aiming(); }
-    bool at_handoff() const { return false; }
+    // The ride's last list has run (ECustomTransition, ESetVideo paris2): the app plays the movie between the
+    // halves here, and the ride completes on the ticks after it.
+    bool at_handoff() const { return handoff_ticks_ > 0; }
     float shot_seconds() const { return shot_seconds_; }
     float seconds() const { return seconds_; }
     int ammo() const { return ammo_; }
@@ -67,18 +70,7 @@ public:
 private:
     static constexpr int kMagazine = 6;
 
-    // One continuous run of road segments carrying the same route tag (`rs` +90), with the speed recorded
-    // on each segment (+76).
-    struct Route {
-        int id = 0;
-        std::vector<Vec3> points;
-        std::vector<float> distances, speeds;   // distance at each point; speed of the segment after it
-        float length() const { return distances.back(); }
-        Vec3 point(float along) const;
-        float speed(float along) const;
-        // The distance along the route nearest `p`; `side` is how far right of it `p` lies, `off` how far away.
-        float project(const Vec3& p, float* side = nullptr, float* off = nullptr) const;
-    };
+    using Route = TaggedRoute;
 
     struct Car {
         enum class Mode { Hold, Road, Pursue, Spline };
@@ -145,6 +137,7 @@ private:
     float helicopter_speed_ = 0;
     int ammo_ = kMagazine, shots_fired_ = 0, targets_hit_ = 0;
     bool sniper_view_ = true, chain_released_ = false, failed_ = false;
+    int handoff_ticks_ = 0;
     Result result_ = Result::Running;
     PadHistory input_{};
 };

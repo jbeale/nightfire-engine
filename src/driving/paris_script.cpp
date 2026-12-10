@@ -25,10 +25,11 @@ constexpr int kChaseTimer = 3;           // el#688: 300 s
 constexpr int kNukeCommand = 45;         // el#678 sends the van down path_SEQ5STDVan when time runs out
 // SWeaponManager types named by ESetSpecialWeapon. Which gadget each number is is inferred from where the
 // script hands it out and the speech beside it, not read from the weapon table.
-constexpr int kWeaponSmoke = 11, kWeaponMissiles = 18, kWeaponBoost = 3, kWeaponEmp = 14;
+constexpr int kWeaponSmoke = 11, kWeaponTwoWheels = 18, kWeaponBoost = 3, kWeaponEmp = 14;
 }  // namespace
 
 void Mission::start_paris_script() {
+    paris_routes_ = load_tagged_routes(level_.carp(), data_.route);
     start_mission_script(difficulty_);
     script_->fire_trigger(kLeaveRideTrigger, *this);
     // The car is launched down the street at 35 units a second. The port seeds its own traffic along the
@@ -40,6 +41,114 @@ void Mission::start_paris_script() {
         const float along = dot(offset, ahead);
         if (along > -10.0f && along < 160.0f && length(offset - ahead * along) < 9.0f) car.active = false;
     }
+}
+
+// An AICo command for a chase car: navigation (4 a tagged route, 2 and 3 pursuit, 1 stop), attack mode, speed
+// limit, minimum distance and scaler, and the element it is aimed at (-1 the player). The teleport byte sets
+// the car down at the command's own place first.
+void Mission::paris_order(AiCar& actor, int command, int target) {
+    const AiCommand* order = script_scene_ ? script_scene_->ai().command(command) : nullptr;
+    if (!order || !actor.driver) return;
+    const float yaw = std::atan2(order->forward[0], order->forward[2]);
+    if (order->teleport) {
+        actor.driver->reset(order->target + Vec3{0, 0.4f, 0}, yaw, session_.collision(), true);
+        actor.order_route = -1;
+        actor.paris_lane = -1;
+    }
+    actor.order_attack = order->attack;
+    actor.order_limit = order->speed_limit;
+    actor.order_min = order->min_distance;
+    actor.order_scaler = order->speed_scaler;
+    actor.order_target = target;
+    const Vec3 at = actor.driver->position();
+    if (order->navigate == 4) {
+        actor.order_nav = order->speed_limit > 0 ? 2 : 1;
+        int found = -1;
+        float best = 45.0f;
+        for (std::size_t i = 0; i < paris_routes_.size(); ++i) {
+            if (paris_routes_[i].id != order->route) continue;
+            float off = 0;
+            paris_routes_[i].project(at, nullptr, &off);
+            if (off < best) best = off, found = int(i);
+        }
+        if (found >= 0 && found != actor.order_route) {
+            actor.order_route = found;
+            actor.order_along = paris_routes_[std::size_t(found)].project(at);
+        }
+        if (actor.order_route < 0 && actor.order_nav == 2) actor.order_nav = 3;   // no such road here: by the graph
+    } else if (order->navigate == 2 || order->navigate == 3) {
+        actor.order_nav = 3;
+        actor.order_route = -1;
+    } else if (order->navigate == 1) {
+        actor.order_nav = 1;
+    }
+    if (order->start_speed > 0 && actor.order_nav != 1) {
+        const Axes axes = actor.driver->vehicle().body().axes();
+        actor.driver->vehicle().set_scene_pose(actor.driver->position(), axes, axes.forward * order->start_speed);
+    }
+}
+
+// The speed the order's attack mode asks for (AIGroundVehicle::DoAttackMode, 0x12e808), as in the ride
+// (ParisIntro::wanted_speed): 15 the road's recorded speed banded to the target, 14 pacing it, 13 pursuit.
+float Mission::paris_order_speed(const AiCar& actor, float base) const {
+    Vec3 to = session_.player_position() - actor.driver->position();
+    float pace = session_.player_speed();
+    if (actor.order_target >= 0 && actor.order_target != actor.roster_slot) {
+        const auto prey = std::ranges::find(ai_, actor.order_target, &AiCar::roster_slot);
+        if (prey != ai_.end() && prey->active && prey->driver) {
+            to = prey->driver->position() - actor.driver->position();
+            pace = std::abs(prey->driver->speed());
+        }
+    } else if (actor.order_target == actor.roster_slot) {
+        to = {};   // aimed at itself: always "inside the minimum distance", so it runs at its limit
+        pace = std::abs(actor.driver->speed());
+    }
+    to[1] = 0;
+    const float distance = length(to), reach = actor.order_min;
+    const bool ahead = dot(actor.driver->forward(), to) >= 0.0f;
+    float want = actor.order_limit;
+    if (actor.order_attack == 13) {
+        if (distance < reach) want = ahead ? 0.8f * pace : std::max(30.0f, pace * actor.order_scaler);
+        else want = std::max(30.0f, pace * std::min(actor.order_scaler, 0.75f * distance / std::max(reach, 1.0f))) *
+                    (distance > 2.0f * reach ? actor.order_scaler : 1.0f);
+    } else if (actor.order_attack == 15) {
+        want = distance < reach || ahead ? std::max(base, 1.1f * pace)
+             : distance >= 2.0f * reach ? 0.75f * base : std::max(0.85f * base, 0.85f * pace);
+    } else if (actor.order_attack == 14) {
+        want = std::max(10.0f, distance < reach || ahead ? pace * actor.order_scaler : 0.8f * pace);
+    }
+    return std::min(want, actor.order_limit);
+}
+
+// Where a car under a route order steers and how fast: a point kept ahead on its tagged route, at the
+// attack mode's speed. The original steers a physical car at such a point too; the look-ahead, the easing
+// into bends and the reset of a car that has left its road are the port's.
+TrafficTarget Mission::paris_route_target(AiCar& actor) {
+    const TaggedRoute& route = paris_routes_[std::size_t(actor.order_route)];
+    const Vec3 position = actor.driver->position();
+    float off = 0;
+    const float nearest = route.project(position, nullptr, &off);
+    if (nearest > actor.order_along && nearest < actor.order_along + 40.0f) actor.order_along = nearest;
+    const auto heading_at = [&](float along) {
+        Vec3 d = route.point(along + 1.5f) - route.point(along - 1.5f);
+        d[1] = 0;
+        const float n = length(d);
+        return n > 1e-4f ? d * (1.0f / n) : actor.driver->forward();
+    };
+    if (off > 13.0f || actor.driver->vehicle().body().axes().up[1] < 0.35f) actor.paris_lost_road_time += kTickDt;
+    else actor.paris_lost_road_time = 0.0f;
+    if (actor.paris_lost_road_time > 0.8f) {
+        const Vec3 h = heading_at(actor.order_along);
+        actor.driver->reset(route.point(actor.order_along), std::atan2(h[0], h[2]), session_.collision(), true);
+        actor.paris_lost_road_time = 0.0f;
+    }
+    const float preview = 5.8f + std::abs(actor.driver->speed()) * 0.32f;
+    const float remaining = route.length() - actor.order_along;
+    const Vec3 here = heading_at(actor.order_along), there = heading_at(actor.order_along + preview * 1.6f);
+    float speed = paris_order_speed(actor, route.speed(actor.order_along));
+    speed = std::lerp(std::min(speed, 9.0f), speed, std::clamp(dot(here, there), 0.0f, 1.0f));
+    speed = std::min(speed, std::max(0.0f, (remaining - 2.2f) * 0.72f));
+    return {route.point(std::min(actor.order_along + preview, route.length())), there, speed, true};
 }
 
 // The role for an element under a command. Elements flagged 0x40 are the ones that never attack (the bomb
@@ -87,14 +196,17 @@ bool Mission::paris_script_event(const ScriptEvent& event, std::string_view name
             player_weapons_.add_gadget(GadgetKind::Smoke);
         if (weapon == kWeaponBoost && player_weapons_.gadget_count(GadgetKind::Boost) == 0)
             player_weapons_.add_gadget(GadgetKind::Boost);
-        if (weapon == kWeaponMissiles && player_weapons_.ammo(SecondaryKind::Missiles) == 0)
-            player_weapons_.add_ammo(SecondaryKind::Missiles, 4);
+        paris_two_wheels_ready_ = weapon == kWeaponTwoWheels;
         if (weapon == kWeaponEmp) objective_ = "Disable the bomb van with the EMP";
         return true;
     }
+    if (name == "ETwoWheelsOff" || name == "ETwoWheelsOn") {
+        paris_two_wheels_ = name == "ETwoWheelsOn";
+        return true;
+    }
     if (name == "EGadgetOn") {
-        // (gadget, seconds): the HUD shows the gadget's tile. 0 comes with the smoke, 1 with weapon 18, 2 with
-        // the EMP and 3 with the boost.
+        // (gadget, seconds): the HUD shows the gadget's tile. 0 comes with the smoke, 1 with the two-wheel
+        // gadget before the alley, 2 with the EMP and 3 with the boost.
         hud_.q_gadget = event.args.empty() ? -1 : event.args[0].as_int();
         hud_.q_gadget_seconds = event.args.size() > 1 ? event.args[1].as_float() : 5.0f;
         hud_.q_gadget_start = hud_.time_s;
@@ -110,9 +222,17 @@ bool Mission::paris_script_event(const ScriptEvent& event, std::string_view name
             }
         return true;
     }
-    // The bridge: the script tests the car's speed at the ramp (above 50 it cuts to the jump camera in slow
-    // motion, below it the car falls short and the mission is lost). The port still stages the jump itself.
-    if (name == "EFireTriggerSpeedCondition") return true;
+    if (name == "EFireTriggerSpeedCondition") {
+        // (trigger, speed, below) (0x14c8c8): fires the trigger if the car is faster than `speed`, or slower
+        // when the flag is set. At the bridge ramp (trigger 630, above 50) it arms trigger 657 on the far
+        // side. The two triggers that would lose the mission for a slow car are never enabled, so a car that
+        // falls short only gets the reset out of the river. The port's staged crossing carries any car over.
+        const ScriptArg* which = arg(0, Kind::Trigger);
+        const float speed = event.args.size() > 1 ? float(event.args[1].as_int()) : 0.0f;
+        const bool below = event.args.size() > 2 && event.args[2].as_int() != 0;
+        if (which && (session_.player_speed() < speed) == below) script_->fire_trigger(std::size_t(which->index), *this);
+        return true;
+    }
     if (name == "EControlToCPU") {
         script_car_stop_ = true;   // only used when time runs out: the car is taken away and stopped
         return true;
@@ -137,10 +257,21 @@ bool Mission::paris_script_event(const ScriptEvent& event, std::string_view name
             return true;
         }
         const AiElement* element = script_scene_->ai().element(actor->roster_slot);
+        if (!element) {
+            actor->active = true;
+            return true;
+        }
+        if (!actor->active) {
+            // On stage where it was placed, under its default command.
+            actor->driver->reset(element->position + Vec3{0, 0.4f, 0}, std::atan2(element->forward[0], element->forward[2]),
+                                 session_.collision(), true);
+            actor->order_nav = 0;
+            actor->order_route = actor->paris_lane = -1;
+        }
         actor->active = true;
-        if (!element) return true;
         if (const auto role = role_of_command(element->default_command))
             actor->driver->set_role(paris_role(*element, *role));
+        paris_order(*actor, element->default_command, -1);
         return true;
     }
     if (name == "EAICommand") {
@@ -155,6 +286,8 @@ bool Mission::paris_script_event(const ScriptEvent& event, std::string_view name
         const AiElement* element = script_scene_->ai().element(actor->roster_slot);
         if (!element) return true;
         if (const auto role = role_of_command(command->index)) actor->driver->set_role(paris_role(*element, *role));
+        const ScriptArg* target = arg(1, Kind::AiElement);
+        paris_order(*actor, command->index, target ? target->index : -1);
         return true;
     }
     if (name == "EPlaySoundPos") {
@@ -202,6 +335,23 @@ bool Mission::paris_script_event(const ScriptEvent& event, std::string_view name
         return true;
     }
     return false;
+}
+
+// The car up on its right wheels. The original tips the simulated car; here the driven car stays level and
+// is drawn rolled about the line of its right wheels, and standing cars do not stop it (mission.cpp).
+std::optional<Mat4> Mission::paris_two_wheel_lift() const {
+    if (paris_two_wheel_lean_ <= 0.001f) return std::nullopt;
+    const Axes axes = session_.vehicle().body().axes();
+    const float angle = -paris_two_wheel_lean_ * 0.87f;   // 50 degrees, left side up
+    const float c = std::cos(angle), s = std::sin(angle);
+    const Vec3 k = axes.forward;
+    const Vec3 pivot = session_.player_position() + axes.right * 0.9f - axes.up * 0.6f;
+    // Rodrigues: rotation about the forward axis, as the columns of a column-major matrix.
+    const auto column = [&](const Vec3& v) { return v * c + cross(k, v) * s + k * (dot(k, v) * (1.0f - c)); };
+    const Vec3 x = column({1, 0, 0}), y = column({0, 1, 0}), z = column({0, 0, 1});
+    const Vec3 moved = x * pivot[0] + y * pivot[1] + z * pivot[2];
+    const Vec3 t = pivot - moved;
+    return Mat4{x[0], x[1], x[2], 0, y[0], y[1], y[2], 0, z[0], z[1], z[2], 0, t[0], t[1], t[2], 1};
 }
 
 // The chase's countdown is the script's timer 3; before the script starts it the full five minutes show.

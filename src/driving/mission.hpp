@@ -17,6 +17,7 @@
 #include "driving/road_network.hpp"
 #include "driving/scene_path.hpp"
 #include "driving/script_runtime.hpp"
+#include "driving/tagged_route.hpp"
 #include "driving/script_scene.hpp"
 #include "game/input.hpp"
 
@@ -69,6 +70,10 @@ struct AiCar {
     float lane_distance = 0;
     int paris_lane = -1;
     float paris_lost_road_time = 0.0f;
+    // The script's standing order for a Paris car (paris_script.cpp): 0 none, 1 hold, 2 a tagged route,
+    // 3 pursuit over the road graph.
+    int order_nav = 0, order_route = -1, order_attack = 0, order_target = -1;
+    float order_along = 0, order_limit = 0, order_min = 15, order_scaler = 1.1f;
     std::vector<Vec3> flight_waypoints;
     std::size_t flight_waypoint = 0;
     std::size_t flight_loop = 0;
@@ -124,6 +129,8 @@ public:
     const DrivingHud& hud() const { return hud_; }
     const AlpineEscape* alpine() const { return alpine_.get(); }
     AlpineEscape* alpine() { return alpine_.get(); }
+    // The lift of the player's car onto two wheels, as a world transform for its body and wheels.
+    std::optional<Mat4> paris_two_wheel_lift() const;
     const ParisIntro* paris_intro() const { return paris_intro_.get(); }
     const MissionData& data() const { return data_; }
     const RoadNetwork& road() const { return road_; }
@@ -356,6 +363,14 @@ private:
     std::size_t paris_van_route_ = 0;
     float paris_van_distance_ = 0.0f;
     float paris_van_speed_ = 0.0f;
+    float paris_rollover_time_ = 0.0f;
+    // The two-wheel gadget (special weapon 18, handed out before the alley): ready, on, and how far over.
+    bool paris_two_wheels_ready_ = false, paris_two_wheels_ = false;
+    float paris_two_wheel_lean_ = 0.0f;
+    std::vector<TaggedRoute> paris_routes_;
+    void paris_order(AiCar& actor, int command, int target);
+    float paris_order_speed(const AiCar& actor, float base) const;
+    TrafficTarget paris_route_target(AiCar& actor);
     std::vector<Trigger> paris_chase_triggers_;
     ScenePath paris_finale_camera_path_;
     ScenePath paris_finale_van_path_;
