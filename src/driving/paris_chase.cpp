@@ -282,6 +282,9 @@ void Mission::set_paris_actor(int slot, AiRole role, bool active) {
 void Mission::start_paris_chase(DrivingCheckpoint checkpoint) {
     if (paris_chase_ || session_.kind() != PlayerKind::Car || data_.route.size() <= 644) return;
     const bool chase_opening = checkpoint == DrivingCheckpoint::ParisChase;
+    // From the chase's own start in the mission's car the script runs it (paris_script.cpp). The later
+    // checkpoints keep the hand-made cues: the script's state at those points is not reconstructed.
+    const bool scripted = chase_opening && session_.car() == level_.desc().player_car;
     std::size_t from = 644, to = 648;
     switch (checkpoint) {
         case DrivingCheckpoint::ParisRoadblock: from = 109; to = 96; break;
@@ -295,17 +298,18 @@ void Mission::start_paris_chase(DrivingCheckpoint checkpoint) {
     paris_supported_position_ = session_.player_position();
     paris_chase_ = true;
     paris_emp_available_ = checkpoint == DrivingCheckpoint::ParisFinalPursuit;
-    if (!paris_emp_available_) player_weapons_.add_gadget(GadgetKind::Smoke);
+    if (!paris_emp_available_ && !scripted) player_weapons_.add_gadget(GadgetKind::Smoke);
     paris_bridge_crossed_ = checkpoint == DrivingCheckpoint::ParisFinalPursuit;
     paris_chase_start_ = ticks_;
     gates_.clear();
     for (auto& actor : ai_)
         if (actor.roster_slot >= 0) actor.active = false;
-    if (chase_opening) {
+    if (chase_opening && !scripted) {
         set_paris_actor(2, AiRole::Pursuer);
         set_paris_actor(24, AiRole::Pursuer);
     }
     for (const auto& trigger : data_.triggers) {
+        if (scripted) break;
         if (trigger.pos[2] > start[2] + 25.0f || trigger.element == kSplashElement) continue;
         if (trigger.element == kVanStart ||
             std::ranges::find(kActors, trigger.element, &ActorCue::element) != std::end(kActors) ||
@@ -318,7 +322,8 @@ void Mission::start_paris_chase(DrivingCheckpoint checkpoint) {
     objective_ = paris_emp_available_ ? "Disable the bomb van with the EMP" : "Pursue the bomb van";
     hud_.objective = objective_;
     hud_.time_remaining = kChaseSeconds;
-    sfx_.push_back({std::string(kParisChaseMusic), start, 1.0f});
+    if (!scripted) sfx_.push_back({std::string(kParisChaseMusic), start, 1.0f});
+    else start_paris_script();
     if (checkpoint == DrivingCheckpoint::ParisFinalPursuit) launch_paris_van(14);
 }
 
@@ -334,14 +339,37 @@ void Mission::launch_paris_van(std::size_t route_node) {
     }
 }
 
+// The bomb van on its last road (route tag 0, nodes 304 on). Its command (0: attack mode 15, minimum
+// distance 15, limit 60) drives the speed recorded on the road, banded to the player the way
+// AIGroundVehicle::DoAttackMode (0x12e808) does it: 1.1 of the player's speed while the player is ahead or
+// inside the minimum distance, 0.85 of the road's out to twice that, 0.75 beyond. The recorded speeds are 45
+// from its start, 35 where it joins the player's road just past the bridge and 60 along the quays.
+//
+// One bound is the port's: beyond twice the minimum distance the van also goes no faster than nine tenths
+// of the player. At 0.75 of 60 it would leave the port's car behind for good and be found parked at the end
+// of its road.
 void Mission::tick_paris_van(AiCar& van) {
     std::size_t& index = paris_van_route_;
     constexpr std::size_t end = std::size(kVanRoad) - 1;
     const auto point = [&](std::size_t i) { return data_.route[kVanRoad[i]]; };
     index = std::min(index, end - 1);
-    constexpr float cruise = 14.5f;
-    const float speed = paris_van_disabled_at_ < 0 ? cruise
-        : std::max(0.0f, cruise - 10.0f * float(ticks_ - paris_van_disabled_at_) / kTicksPerSecond);
+    constexpr float kLimit = 60.0f, kReach = 15.0f;
+    const Vec3 start = point(index), goal = point(index + 1);
+    Vec3 heading = goal - start;
+    heading[1] = 0.0f;
+    heading = vnormalized(heading);
+    const float base = index < 4 ? 45.0f : index < 7 ? 35.0f : 60.0f;
+    Vec3 to = session_.player_position() - van.driver->position();
+    to[1] = 0;
+    const float distance = length(to), pace = session_.player_speed();
+    const bool player_ahead = dot(heading, to) >= 0.0f;
+    float want = distance < kReach || player_ahead ? std::max(base, 1.1f * pace)
+               : distance >= 2.0f * kReach ? std::min(0.75f * base, std::max(0.9f * pace, 12.0f))
+               : std::max(0.85f * base, 0.85f * pace);
+    want = std::min(want, kLimit);
+    if (paris_van_disabled_at_ >= 0) want = 0;
+    paris_van_speed_ += std::clamp(want - paris_van_speed_, -10.0f / kTicksPerSecond, 12.0f / kTicksPerSecond);
+    const float speed = paris_van_speed_;
     float segment = length(point(index + 1) - point(index));
     paris_van_distance_ += speed / kTicksPerSecond;
     while (index + 1 < end && paris_van_distance_ > segment) {
@@ -349,14 +377,15 @@ void Mission::tick_paris_van(AiCar& van) {
         segment = length(point(index + 2) - point(index + 1));
         ++index;
     }
-    const Vec3 start = point(index), goal = point(index + 1);
-    Vec3 heading = goal - start;
-    heading[1] = 0.0f;
-    heading = vnormalized(heading);
+    const Vec3 from = point(index), next = point(index + 1);
     const float progress = std::min(paris_van_distance_ / segment, 1.0f);
-    const Vec3 position = start + (goal - start) * progress + Vec3{0.0f, 0.4f, 0.0f};
-    const Vec3 velocity = heading * (index + 1 == end && progress == 1.0f ? 0.0f : speed);
-    van.driver->vehicle().set_scene_pose(position, axes_from_yaw(yaw_toward(start, goal)), velocity);
+    const bool arrived = index + 1 == end && progress == 1.0f;
+    if (arrived) paris_van_speed_ = 0;
+    Vec3 along = next - from;
+    along[1] = 0.0f;
+    const Vec3 position = from + (next - from) * progress + Vec3{0.0f, 0.4f, 0.0f};
+    van.driver->vehicle().set_scene_pose(position, axes_from_yaw(yaw_toward(from, next)),
+                                         vnormalized(along) * (arrived ? 0.0f : speed));
 }
 
 void Mission::tick_paris_chase(const Vec3& previous) {
@@ -404,8 +433,10 @@ void Mission::tick_paris_chase(const Vec3& previous) {
 
     const auto van = std::ranges::find(ai_, kBombVanSlot, &AiCar::roster_slot);
     const bool van_destroyed = van != ai_.end() && van->active && !van->live();
-    hud_.time_remaining = std::max(0.0f, float(kChaseSeconds) - float(ticks_ - paris_chase_start_) / kTicksPerSecond);
-    if (hud_.time_remaining == 0.0f || van_destroyed) {
+    hud_.time_remaining = script_ ? paris_script_time()
+        : std::max(0.0f, float(kChaseSeconds) - float(ticks_ - paris_chase_start_) / kTicksPerSecond);
+    // With the script, running out of time and losing the van are its rules' to call.
+    if (!script_ && (hud_.time_remaining == 0.0f || van_destroyed)) {
         state_ = MissionState::Lost;
         banner_ = van_destroyed ? "MISSION FAILED - bomb van destroyed" : "MISSION FAILED - time expired";
         return;
@@ -416,7 +447,7 @@ void Mission::tick_paris_chase(const Vec3& previous) {
     hud_.gadget_emp = player_weapons_.gadget_count(GadgetKind::Emp);
 
     // el756 passes the objective and gives the van three seconds before the stunt.
-    if (paris_van_disabled_at_ >= 0 && ticks_ - paris_van_disabled_at_ >= 3 * kTicksPerSecond) {
+    if (!script_ && paris_van_disabled_at_ >= 0 && ticks_ - paris_van_disabled_at_ >= 3 * kTicksPerSecond) {
         paris_finale_start_ = ticks_;
         objective_ = "Bomb van intercepted";
         projectiles_.clear();
@@ -434,8 +465,9 @@ bool Mission::tick_paris_bridge() {
     Vec3 velocity = (p - session_.player_position()) * kTicksPerSecond;
     if (landed) velocity[1] = 0.0f;
     const Vec3 forward = vnormalized(velocity);
-    const Vec3 right = vnormalized(cross(forward, {0, 1, 0}));
-    const Vec3 up = cross(right, forward);
+    // Right-handed about up: with the cross product the other way round the car flew and landed tail first.
+    const Vec3 right = vnormalized(cross({0, 1, 0}, forward));
+    const Vec3 up = cross(forward, right);
     const Mat4 pose{forward[0], forward[1], forward[2], 0, up[0], up[1], up[2], 0,
                     -right[0], -right[1], -right[2], 0, p[0], p[1], p[2], 1};
     session_.set_scene_car_pose(pose, velocity, landed);

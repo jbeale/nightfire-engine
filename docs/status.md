@@ -2588,8 +2588,9 @@ Goal: another driving mission should run on the script without a hand-built host
   hangs sphere trigger 267, which no car could otherwise reach. Its list swaps the police cars, turns the
   letterbox on, plays `path_CameraBridgeJump`, puts the car on `path_STDVanquishBridgeJump`, sets the sim rate
   to 0.6 and releases the `bridgejump` stream. Trigger 268 on the far side turns it all off with
-  `EControlToPlayer`. Inferred: the float of `EResetPlayerCarPos` is a height above the trigger, which is the
-  only reading that lets trigger 267 fire.
+  `EControlToPlayer`. Inferred at the time: the float of `EResetPlayerCarPos` is a height above the trigger.
+  **Corrected since** (see "Paris Prelude: the chase runs on the script"): the event's code makes it a speed
+  along the trigger's facing. The port's handling here was not changed and still treats it as a height.
 - **In the port.** `EResetPlayerCarPos` offers the place it would put the car to the triggers at once, and if
   that starts a ride the car is left where it is. While the script has the car on a spline the car is the
   path's key pose and the view is the script's camera spline; `ESetSimRate` slows the scene's paths and
@@ -2628,3 +2629,176 @@ Goal: another driving mission should run on the script without a hand-built host
   smoke gadget hand-out and the first objective texts. Checkpoint starts still use the port's staging
   throughout.
 
+
+### Paris Prelude: the chase runs on the script
+
+- **Shape of the script** (read from its lists). One script covers the helicopter ride (stages 19, 5, 6, 8,
+  13) and the car chase. Trigger 685 at the helicopter's start puts the player on `path_Helicopter02`; rule
+  34 ends the ride (`ECustomTransition`, `ESetVideo paris2.mad`, `EEndControlToSpline`, `EResetPlayerCarPos`
+  at trigger 683). Trigger 741 (never tested against vehicles) holds the same hand-over as a list of its own.
+  Trigger 687 two units on starts the chase: music `all`, objective 2801, timer 3 at 300 s, elements 24 and
+  2 on stage, stage 27.
+- **Events decoded for this.** `EResetPlayerCarPos(trigger, f)` (0x156460): the car is set at the trigger
+  facing the trigger's way and its velocity becomes that direction times `f`; `f` is a speed (35 at the
+  chase start, 10 out of the river). `EFireTriggerSpeedCondition(trigger, v, below)` (0x14c8c8): fires the
+  trigger if the firing vehicle's speed is above `v`, or below it when the flag is set. `ESetSpecialWeapon`
+  (0x20bff0) sets the weapon manager's special weapon; type 2 also loads 200 rounds. `EGadgetOn(n, seconds)`
+  goes to the HUD.
+- **Programmer events** (callers of 0x208540). 24 is raised at mission start when a launch flag is set
+  (word 0x100618 is 1 and two others are 0), and the script uses it for the guided first play: camera
+  lock-ons, button prompts, the car driven by the CPU at the start of the chase. 0 is raised when an EMP
+  reaches a `paris_bombvan`. 5 is raised for launch mode 3 or 4. 17 comes from AI vehicle code inside a
+  5-unit test and is taken to be a pursuer caught in smoke (inferred). 4 is a five-second timeout.
+- **In the port.** From the chase's own start in the Vanquish the script runs: the hand-over is trigger
+  741's list, then the script's own triggers and rules decide who is on stage and under which command,
+  speech and music, the countdown and what happens when it ends (`nukedeath`, the fixed camera, the
+  explosions five seconds later), gadget hand-outs, the win two seconds after the EMP, and the ways to lose.
+  Programmer event 24 is not raised, so the chase is the unguided version. Still the port's: how cars drive,
+  the bomb van's route, the bridge jump (the script decides it by speed at the ramp: over 50 cuts to the
+  jump camera in slow motion, under 50 fails), the closing shot and where traffic is. The later checkpoints
+  (roadblock, quays, final pursuit) keep the hand-made cues. The helicopter ride is the next section.
+- **Inferred, not read:** which gadget each special weapon number is (11 smoke, 18 missiles, 3 boost, 14
+  EMP), from where the script hands them out and the speech beside them; that elements flagged 0x40 never
+  attack, so a route command makes them run and not chase.
+- **Not modelled:** the two-wheel alley (stages 10 and 11: slow motion while the car is on two wheels),
+  `ESpawnTraffic`, teleporting commands, the arch collapse and hydrant animations, objective markers, the
+  letterbox. A wall trigger across the roadblock (trigger 606) fails the mission for a car that reaches it at
+  street level; the original route goes over the truck's ramp. Whether the port's car clears it was not
+  played.
+- **Traced** by a harness run that set the car down at points along the route: each hand-out, activation,
+  command and speech line fired where its trigger is; an EMP on the van gave stage 2, `EForceCarStop`, and
+  the win 2.1 s later through the closing shot; left alone, the countdown gave the van's last command at
+  299 s and the loss at 303 s; an idle car at the start is shot dead by the two pursuers at 209 s. From the
+  helicopter start the hand-over also starts the script. Nothing here was played by hand.
+
+### Paris Prelude: chase fixes after play
+
+- **The bridge jump flew tail first.** `tick_paris_bridge` built the car's right axis as forward x up, the
+  mirror of what `set_scene_car_pose` takes, so the car crossed and landed facing back the way it came.
+  Now up x forward. The jump itself is still the port's staged arc. The script's own bridge is a driven
+  jump: trigger 630 on the ramp fires trigger 694 if the car is above 50 units a second (the boost is handed
+  out at trigger 672 for this), and triggers 564 and 586 lose the mission below it. Not done.
+- **The bomb van** (element 1) is activated by trigger 666 at (-1143, -1324), one block before the bridge,
+  and drives route tag 0 from node 304: it joins the player's road just past the bridge landing. It now
+  takes its command's pace (0: attack mode 15, minimum distance 15, limit 60) from the speeds recorded on
+  that road (45, 35 at the join, 60 along the quays), banded to the player as `DoAttackMode` does. Before
+  it cruised at 14.5 units a second. The port's bound: beyond twice the minimum distance it goes no faster
+  than nine tenths of the player, or it would leave for good. It is not moved during the staged jump.
+- **The Q gadget tile.** `EGadgetOn(gadget, seconds)` (HUD 0x244f48) brings a gadget's tile out from the
+  iris over half a second, flashes it twice and keeps it for the seconds given. The tiles are in the
+  driving HUD GAL's button library (`turb`, `2whl`, `Twrm`, `qemp`, `smok`: 71 by 49 texels from (91, 0)).
+  Gadget 0 comes with the smoke, 1 with weapon 18, 2 with the EMP, 3 with the boost. Where the tile rests
+  and the tile for gadget 1 (`Twrm`) are the port's choice.
+- **Pulling away threw the car forward.** Spinning rear wheels are driven `WS_ACCEL` (30) times as hard, on
+  full lock at low speed and whenever the throttle opens while the car rolls backwards; unbounded this took
+  the car from rest to 50 km/h in two ticks. `add_wheel_forces` now bounds that drive by the tyre's
+  friction limit, as it already bounds the sideways force. Whether the original bounds it is not read; this
+  is in the shared `Vehicle`, so it holds for every car mission.
+- **Traced:** from (-1143, -1400) the car takes the jump nose first and lands at 105 km/h facing down the
+  street; the van is 14 units ahead at the landing and then holds 15 to 25 ahead of a car at 30 to 40
+  units a second; reverse then throttle goes from -5 to +1.5 units a second in ten ticks. Not played.
+
+### Paris Prelude: rendering faults (all long-standing; HEAD 18eb7b4 shows them too)
+
+- **Scenery seen through scenery, the bridge deck as open lattice.** `SceneRenderer::draw` drew every
+  `texalpha=deepA` batch blended with depth writes off; the whole Alexander bridge is one such texture, as
+  are roofs, park walls and lamp posts. The original's `texalpha` state (0x1CD850) blends with an alpha test
+  of AREF 1 and RGB-only on fail, so every texel with any alpha writes depth. A middle pass now draws the
+  nearly opaque texels (alpha 0.9 and up) of blended batches with depth writes on.
+- **Hollow sign frames floating over buildings.** `modify=glaregen;alphatest=off;texalpha=deepA` was read
+  as translucent, and sign faces carry alpha 8/255. In the executable `alphatest=off` clears the alpha
+  test, `texalpha` then does nothing and `glaregen` clears blending (0x1CD7F8, 0x1CD850, 0x1CDD58): these
+  surfaces are opaque and the alpha is a glare mask. Track decoders now treat them so (`ChainState::
+  alpha_mask`); 115 sign faces, lamp glass and light strings came back. `Paris_Tree_L`'s branch strip,
+  which that exposed as stray triangles, takes the nearest earlier strip state of its model.
+- **Street lights popping.** `set_street_lights` took the 24 best lamps at full strength and only those got
+  glares. Now 48, each fading to nothing as its rank nears the cut; glares for every lamp within 205 units;
+  markers with no radius take no slot. Checked in stills only, not in motion.
+- **Henchmen's saloons with the bonnet open.** `Mission::car_model` drew part 0 alone, the shell; bonnet,
+  boot lid and glass are separate bound parts. All bound parts that are not wheels are now assembled in
+  part 0's frame; part 8 (shattered glass) is left out on MIS01, which is inferred beyond the saloon and
+  the blue hatchback. The same branch serves Enemies Vanquished and the island henchman, not looked at.
+- **Side effects elsewhere:** Alpine Escape's garage shutter and door frame draw darker and lamp posts now
+  hide their glares; the underwater level's glow strips draw opaque; the island levels show more glares.
+- **Not settled:** the bridge is a 65-unit stub ending over the river, which is what the placement table
+  holds; the plain `Paris_Tree1` still shows no lights.
+
+### Paris Prelude: the helicopter ride runs on the script
+
+- **What the script does** (traced; easy, guided). Trigger 685 puts the player on `path_Helicopter02` at
+  throttle 0.71 (stage 19). Triggers strung along the flight path change the throttle, lock the rifle
+  (`ECameraLockOn`), prompt and zoom; triggers on the road are crossed by the cars and move the story on.
+  1. Lock on element 3 at 1.7 s. A blown tyre ("BLOW" == "OUT") starts timer 5 and half a second later the
+     first cutscene: both pursuers on splines, `path_Camera01SEQ1`, sim rate 0.5, Dominique and the van set
+     down and held at (498, 487). 1.9 game seconds later the helicopter is put at 28 % of its path and the
+     chase goes on. No shot by trigger 644: on medium and hard Dominique is killed and the mission lost; on
+     easy trigger 712 cuts to a fixed camera for the crash and M's remark, and the ride continues.
+  2. Element 13 joins on the lower quay and is locked at (317, 693); its gunman shot ("EMPT") starts timer
+     2, then the lock moves to element 17 with a zoom, and its destruction clears the stage. Neither shot
+     taken: Dominique is killed at the top of the ramp and the mission is lost two seconds later.
+  3. Trigger 569 on the flight path plays `path_Camera01SEQ2` at 0.8 with Dominique (now element 8) and
+     element 5 on splines, then locks on 5. Any hit moves on; trigger 628 on the road loses the mission if
+     the cars reach it first.
+  4. The building site: `path_Camera02SEQ3` then `path_Camera03SEQ3` at 0.85, elements 6, 7 and 8 on
+     splines, the helicopter moved to 70 % of `path_Helicopter02_1`. Element 6 is set back at the foot of
+     the ramp and drives up; the rifle locks on trigger 711, the crane's chain, which only a shot fires.
+     The car reaching the top finds trigger 740 (chain cut: `chainshotpass`, `path_Camera01SEQ4`, 0.65) or
+     trigger 720 (not cut: `chainshotfail`).
+  5. Stage 13: a fixed camera on the street, then `ECustomTransition`, `ESetVideo paris2.mad` and the car.
+- **In the port.** `ParisIntro` is now the script's host for the ride, with a script instance of its own
+  (the chase starts a fresh one, as before). The script decides the flight's pace, every camera cut, who is
+  on stage and under which command, the lock-ons, the shot windows, speech and music, and how the ride ends
+  or fails. Game time is scaled by `ESetSimRate`, timers included: that is the reading under which timer
+  5's 1.9 s spans the 60-unit first cutscene at rate 0.5. Programmer event 24 is raised, so this is the
+  guided version in which the script aims; free aim is not offered.
+- **The roads the cars drive.** Road segments (`rs`) with flag 0x8 carry a route tag (byte +90) and a
+  recorded speed (+76). A tag's segments fall into separate runs, each kept as one route: tag 7 is the quay
+  from the start to the top of the ramp (20 units a second, 30 between (438, 546) and (303, 683), which is
+  where trigger 698 opens the helicopter's throttle to 0.85); tag 9 the van's way off the quay; tag 3 the
+  pursuers' way down from the upper street onto the quay, the street to the building site and the site's
+  ramp; tag 8 the courier truck's ramp. A command's route byte picks the run of that tag nearest the car.
+  A car is set on the road under each axle, so it pitches with a ramp.
+- **How fast they go** follows `AIGroundVehicle::DoAttackMode` (0x12e808): mode 15 the road's recorded
+  speed banded to its target (1.1 of the target's speed while the target is ahead or inside the minimum
+  distance, 0.85 out to twice that, 0.75 of the road's speed beyond), mode 14 pacing the target, mode 13
+  pursuit that settles the minimum distance behind. The target is the element the event names, else the
+  player, which here is the helicopter: the cars keep station on it, 15 to 25 units ahead and to its left,
+  which is where the view the script sets looks (`ESetAutoDriveCamOn` is a heading off the nose, camera
+  update 0x1b825c).
+  - **Not as read:** the limit of a command banded to the helicopter is not applied. The limits (19, 20)
+    are below the recorded speeds; held to them the cars fall 60 to 140 units behind the helicopter, the
+    road triggers fire seconds late (stage 6 began 3.7 s after the lock on element 13 that needs it) and
+    the rifle swings back onto empty road. The original applies `min(limit x k, speed)` with k = 1 from
+    `MSet` +696; why that does not hold the cars back there is not known. The distance to the helicopter
+    is measured along the road, since it flies 15 to 40 units to one side.
+  - `ESetRecSpeedOffset(element 8, 0)` writes the multiplier mode 15 applies (AI +0x134). It is ignored:
+    taken literally Dominique would stand still at the top of the street to the building site, 190 units
+    from where the helicopter waits for her.
+- **The lock-on** (`ECameraLockOn`, destructor 0x148e30, camera 0x1bc400 and 0x1b7f54): (element, trigger,
+  wheel 1 to 4, crew member from 1, three offsets, frames, flag). It holds the rifle on a trigger's place,
+  or a wheel, a crew member or the body of an element; the view swings on over the given frames (each
+  frame it moves the share `(total - left) / total` of what is left). `ECameraZoom(percent, sixtieths)`
+  brings the scope up and `EButtonMsgOn` the fire prompt, each from its own trigger a moment after the
+  lock; letting go drops both. The targets: element 3's wheel, element 13's gunman, the bodies of 17 and
+  5, trigger 711 at the crane's hook.
+  - **The port's:** which wheel each number is (the front wheel on the helicopter's side is taken); where
+    a gunman's chest is; the scope's field of view (0.12 rad); and of the event's offset only the height is
+    used (along the helicopter's nose as read, it puts the rifle 0.4 behind a wheel's centre).
+- **A shot** hits the part the rifle is held on once the swing is over, and is offered to the shot triggers
+  along its line (the chain). A wheel goes flat ("BLOW"), a gunman takes 50 points and the car is "EMPT"
+  when he is dead, a body takes 50. The 50 is not read from the weapon table: it is what kills every
+  gunman (10 to 49 points) and element 17 (49), whose death the script waits for, and leaves a 99-point
+  car running, which the script also expects (rule 19 waits for damage to element 5).
+- **Also the port's:** pursuit commands that name no target are taken to be after Dominique; single file
+  within a route; the rifle's magazine (six, reloading itself); the easing back to the set view when a
+  lock is let go; `EPlayCarCameraAnim` as a plain view behind the car.
+- **Not modelled:** `ESetVideo` (the movie between the halves), the letterbox, the button messages' own
+  texts, traffic, damage to Dominique's car from the pursuers' fire, free aim (programmer event 24 is
+  always raised).
+- **Traced** with a shot 0.6 s after each prompt: the first pursuer's tyre at 3.8 s, element 13's gunman
+  at 21.7 s (stage 6 and the lock now come together at 19.9 s), element 17 at 26.3 s, element 5 at 45.5 s
+  from 120 units as the cars come down the street, the chain at 66.1 s, hand-over at 75.9 s. With fire
+  tapped once a second the ride reaches the chase. With no shots: easy fails between 45 and 55 s, medium
+  between 12 and 16 s. Stills at each of these show the cars beside the helicopter and the scope on the
+  tyre, the gunman and the car bodies; at the chain the scope sits within a unit of the hook. Not played
+  by hand.

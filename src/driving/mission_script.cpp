@@ -158,11 +158,12 @@ void Mission::event(const ScriptEvent& event, bool) {
     std::vector<SoundEvent> streams;
     const bool taken = script_scene_->event(event, script_clock_, &streams);
     for (SoundEvent& stream : streams)
-        if (stream.bank.empty() && vanquish_radio_once(stream.name)) {
+        if ((stream.bank.empty() || paris_chase_) && vanquish_radio_once(stream.name)) {
             stream.pos = session_.player_position();
             sfx_.push_back(std::move(stream));
         }
     if (taken) return;
+    if (paris_chase_ && paris_script_event(event, name)) return;
     // The extraction and the finale on the lake (stage 11, on timers 5 and 2).
     if (name == "EForceCarStop" || name == "EEndCarStop") {
         script_car_stop_ = name == "EForceCarStop";
@@ -232,7 +233,9 @@ void Mission::event(const ScriptEvent& event, bool) {
             vanquish_stage_ != VanquishStage::Chase) return;
         const ScriptTrigger& spot = script_->triggers()[std::size_t(where->index)];
         const float yaw = std::atan2(spot.forward[0], spot.forward[2]);
-        // The float is taken as a height above the trigger. At the bridge the script uses it to chain two
+        // The float is a speed along the trigger's facing (0x156460; Paris uses it that way, paris_script.cpp).
+        // This mission's handling predates that reading and takes it as a height above the trigger, which
+        // happens to start the bridge ride; it has not been reworked. At the bridge the script chains two
         // lists: trigger 294 on the ramp resets the car 18 units above trigger 295, which is where the
         // otherwise unreachable sphere trigger 267 hangs, and that one starts the jump. So the place the car
         // is put is offered to the triggers at once, and if that starts a ride the car is not moved at all.

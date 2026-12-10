@@ -36,6 +36,8 @@ struct DrivingHud {
     bool smoke_available = false;
     float smoke_time = 0;          // Q-Smoke trailing emission, seconds remaining
     bool emp_selected = false;
+    int q_gadget = -1;             // EGadgetOn: the gadget tile shown beside the iris
+    float q_gadget_start = 0, q_gadget_seconds = 0;   // against time_s
     int bond_tokens = 0;
     int enemies_remaining = -1;   // Airstrip dispatch objective
     bool shielded = false, boosting = false;

@@ -49,6 +49,7 @@ namespace {
 
 constexpr std::uint32_t kSubHudAtlas = 0x03ffff82;
 constexpr std::uint32_t kSubHudTargetAtlas = 0x03ffff83;
+constexpr std::uint32_t kDriveGadgetAtlas = 0x03ffff84;
 constexpr std::uint32_t kPageEndMission = 0x40000042;
 
 void load_driving_hud_atlases(driving_app::DrivingLevel& level, SpriteLibrary& sprites) {
@@ -72,6 +73,27 @@ void load_driving_hud_atlases(driving_app::DrivingLevel& level, SpriteLibrary& s
             }
     }
     if (found != 2) throw FormatError("Driving HUD atlases are missing");
+}
+
+// The Q gadget tiles (turbo, two wheels, tracker, EMP, smoke) are in the library that also holds the button
+// glyphs: 71 by 49 texels each, stacked from (91, 0).
+void load_driving_gadget_atlas(driving_app::DrivingLevel& level, SpriteLibrary& sprites) {
+    const auto bytes = level.read_file("data\\gfx\\data\\hudNTSC.gal");
+    const Bytes all(bytes);
+    for (std::size_t i = 0; i + 16 <= all.size(); i += 16) {
+        if (std::string_view(reinterpret_cast<const char*>(all.data() + i), 4) != "SHPS") continue;
+        const auto size = load<std::uint32_t>(all, i + 4);
+        if (size < 16 || size > all.size() - i) continue;
+        auto ssh = parse_ssh(all.subspan(i, size));
+        i += (size + 15) / 16 * 16 - 16;
+        if (!ssh.find("smok")) continue;
+        for (auto& image : ssh.images)
+            if (image.name == "MAIN" && image.width == 256 && image.height == 256) {
+                sprites.add(kDriveGadgetAtlas, {0, image.width, image.height, 1, 1, std::move(image.rgba)});
+                return;
+            }
+    }
+    throw FormatError("Driving gadget tiles are missing");
 }
 
 PadState drive_pad(SDL_Gamepad* gamepad, bool gunner, bool submarine) {
@@ -268,6 +290,7 @@ struct DriveSessionApp::Impl {
     float object_sun = 1.0f;          // underwater: smoothed sunlight share at the player (caustics on moving objects)
     bool vehicle_reflections = false; // the player's car has paint / glass finishes to reflect in
     std::unique_ptr<ParisIntroView> paris_view;
+    bool gadget_tiles = false;
     driving_app::SceneRenderer::Handle track_handle{};
     driving_app::SceneRenderer::Handle sky_handle{}, snow_underlay{};
     driving_app::SceneRenderer::Handle body_handle{}, gunner_body_handle{};
@@ -487,6 +510,14 @@ struct DriveSessionApp::Impl {
         if (desc->viv == "MIS11" || desc->viv == "MIS13A" || mission->island_finale()) {
             try {
                 load_driving_hud_atlases(*level, ctx.assets.sprites);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "%s HUD: %s\n", desc->viv.data(), e.what());
+            }
+        }
+        if (desc->viv == "MIS01") {
+            try {
+                load_driving_gadget_atlas(*level, ctx.assets.sprites);
+                gadget_tiles = true;
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "%s HUD: %s\n", desc->viv.data(), e.what());
             }
@@ -2023,6 +2054,20 @@ struct DriveSessionApp::Impl {
             const std::string readout = hud.machine_gun_selected ? "\nMachine Gun"
                 : std::to_string(hud.secondary_ammo) + "\n" + std::string(name);
             text.draw(right - 30.0f, 367, readout, style);
+        }
+        if (const float age = hud.time_s - hud.q_gadget_start; gadget_tiles && hud.q_gadget >= 0 && age >= 0.0f &&
+            age < hud.q_gadget_seconds) {
+            // EGadgetOn (HUD 0x244f48 and the draw after it): the gadget's tile comes out from the iris over
+            // half a second, flashes twice and stays for the event's seconds. Where it comes to rest is the
+            // port's.
+            constexpr float tile_y[] = {196, 98, 147, 0, 49};   // smoke, tracker, EMP, turbo, two wheels
+            const float out = std::min(age / 0.5f, 1.0f), ease = out * out * (3.0f - 2.0f * out);
+            const float left = (ui::kScreenW - ui.canvas_width()) * 0.5f;
+            const float x = left + 30.0f + 94.0f * ease, y = 352.0f - 8.0f * ease;
+            const bool dim = age > 0.5f && age < 1.5f && std::fmod(age - 0.5f, 0.5f) < 0.25f;
+            const float fade = std::min(1.0f, (hud.q_gadget_seconds - age) / 0.5f);
+            const auto alpha = static_cast<std::uint8_t>((dim ? 0.45f : 1.0f) * fade * ease * 128.0f);
+            ui.draw(kDriveGadgetAtlas, {x, y, 71, 49}, {91, tile_y[std::min(hud.q_gadget, 4)], 71, 49}, {128, 128, 128, alpha});
         }
         if (hud.emp_selected || hud.smoke_available || hud.smoke_time > 0.0f) {
             style.align = ui::Align::Right;

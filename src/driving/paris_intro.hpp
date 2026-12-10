@@ -6,14 +6,24 @@
 #include "driving/camera_target.hpp"
 #include "driving/car_weapons.hpp"
 #include "driving/mission_data.hpp"
-#include "driving/scene_path.hpp"
+#include "driving/script_runtime.hpp"
+#include "driving/script_scene.hpp"
 #include "game/input.hpp"
 
 namespace nf::driving {
 
 class TrackCollision;
 
-class ParisIntro {
+// Paris Prelude's helicopter ride, run by the mission's own script (docs/status.md, "Paris Prelude: the
+// helicopter ride runs on the script").
+//
+// The script puts the player on `path_Helicopter02` and from then on decides the pace of the flight, every
+// cut to an authored camera, which cars are on stage and under which command, what the rifle is locked on
+// and how long each shot may take, the speech and music, and how the ride ends or fails. This class is the
+// script's host for that stretch. What it supplies itself: how a car under a road command moves (along its
+// tagged route, see `wanted_speed`), what a shot does to the part the rifle is locked on, and the view from
+// the helicopter's door.
+class ParisIntro : private ScriptRuntime::Host {
 public:
     enum class Result { Running, Complete };
     static constexpr int kFleeingCarSlot = 11;
@@ -25,25 +35,27 @@ public:
     };
     struct PursuitTracer { Vec3 from; Vec3 to; };
 
-    ParisIntro(const CarpFile& carp, const MissionData& data, const TrackCollision& collision, Vec3 front_wheel);
+    ParisIntro(const CarpFile& carp, const MissionData& data, const TrackCollision& collision, Vec3 front_wheel,
+               int difficulty = 0);
     Result tick(const PadState& pad, std::vector<SoundEvent>& sfx);
 
-    bool active() const { return result_ == Result::Running; }
+    bool active() const { return result_ == Result::Running && !failed_; }
+    bool failed() const { return failed_; }
     const CameraPose& camera() const { return camera_; }
     const Mat4& helicopter() const { return helicopter_; }
     const std::vector<Actor>& actors() const { return actors_; }
-    bool aiming() const;
-    bool zooming() const;
-    bool auto_aim() const;
-    bool fire_prompt() const;
-    bool show_rifle() const;
-    bool at_handoff() const;
+    bool aiming() const { return sniper_view_ && zoom_ > 0.3f; }
+    bool zooming() const { return aiming(); }
+    bool auto_aim() const { return aiming() && locked(); }
+    bool fire_prompt() const { return aiming() && prompt_seconds_ > 0 && ammo_ > 0; }
+    bool show_rifle() const { return sniper_view_ && !aiming(); }
+    bool at_handoff() const { return false; }
     float shot_seconds() const { return shot_seconds_; }
     float seconds() const { return seconds_; }
     int ammo() const { return ammo_; }
-    int shots_fired() const { return kMagazine - ammo_; }
-    int targets_hit() const { return shots_fired() - int(chain_released_); }
-    const char* objective() const;
+    int shots_fired() const { return shots_fired_; }
+    int targets_hit() const { return targets_hit_; }
+    const char* objective() const { return "Protect Dominique"; }
     const char* instruction() const;
     std::optional<Vec3> chain_target() const;
     bool chain_released() const { return chain_released_; }
@@ -54,66 +66,85 @@ public:
 
 private:
     static constexpr int kMagazine = 6;
-    enum class Phase {
-        Wheel, WheelCut, Pursuer, Flyover, StreetCut, OpeningCrash, CanalFlight, TurnCut, Gunman, GunmanFlyover, Construction,
-        Chain, ChainRelease, ChainPass, ChainFail, Handoff
-    };
-    void sample();
-    void set_phase(Phase phase);
-    void show_actor(int slot, const Mat4& pose);
 
-    struct PursuitRoad {
-        struct Key { Vec3 position; float distance; };
-        std::vector<Key> keys;
-        void add(const Vec3& p);
+    // One continuous run of road segments carrying the same route tag (`rs` +90), with the speed recorded
+    // on each segment (+76).
+    struct Route {
+        int id = 0;
+        std::vector<Vec3> points;
+        std::vector<float> distances, speeds;   // distance at each point; speed of the segment after it
+        float length() const { return distances.back(); }
         Vec3 point(float along) const;
-        Mat4 car(float along, float lane, const TrackCollision* collision = nullptr) const;
-        float distance_at_x(float x) const;
-    };
-    void sample_opening_street();
-
-    struct OpeningCar {
-        Vec3 start{};
-        float speed = 0;
+        float speed(float along) const;
+        // The distance along the route nearest `p`; `side` is how far right of it `p` lies, `off` how far away.
+        float project(const Vec3& p, float* side = nullptr, float* off = nullptr) const;
     };
 
-    ScenePath flight_, flight_out_;
+    struct Car {
+        enum class Mode { Hold, Road, Pursue, Spline };
+        int element = -1;
+        bool active = false, dead = false, blown = false, empty = false, fire = true, crew = false;
+        Mode mode = Mode::Hold;
+        int route = -1;                 // index into routes_
+        float along = 0, lane = 0, speed = 0;
+        int attack = 0;                 // the command's attack mode: 13 pursue, 14 pace, 15 the road's speed
+        float limit = 0, min_distance = 15, scaler = 1.1f;
+        int target = -1;                // the element the command names, or -1 for the player
+        int spline = -1;
+        float spline_time = 0;
+        float health = 100, crew_health = 0, blown_for = 0;
+        Mat4 pose{};
+        float travelled = 0;
+    };
+
+    void event(const ScriptEvent& event, bool immediate) override;
+    float target_health(int kind, int ai_element) override;
+    bool target_property(int kind, int ai_element, std::uint32_t property, std::int32_t value) override;
+
+    bool locked() const { return lock_element_ >= 0 || lock_trigger_ >= 0; }
+    Car* car(int element);
+    const Car* car(int element) const;
+    void command(Car& car, int command, int target);
+    void join_route(Car& car, int id);
+    void place(Car& car);
+    float wanted_speed(const Car& car) const;
+    void move(Car& car, float dt);
+    void fire(std::vector<SoundEvent>& sfx);
+    std::optional<Vec3> lock_point() const;
+    void view();
+
+    ScriptRuntime script_;
+    ScriptScene scene_;
     const TrackCollision& collision_;
-    ScenePath camera1_, camera2_, camera3_, camera3_seen_from_street_, camera3_seen_from_crane_, camera4_;
-    ScenePath hench1_, hench1_second_, hench2_, hench3_, hench3_second_, hench4_, cobra2_, cobra3_;
-    PursuitRoad canal_road_, turn_exit_road_;
+    std::vector<Route> routes_;
+    std::vector<Car> cars_;
+    std::vector<Actor> actors_;
+    std::vector<CameraPose> cameras_;      // the track's fixed cameras, by Cams index
+    std::vector<SoundEvent>* sfx_ = nullptr;
     CameraPose camera_{};
-    CameraPose chain_fail_camera_{};
-    CameraPose opening_crash_camera_{};
-    CameraPose street_rejoin_camera_{};
     Mat4 helicopter_{};
     std::optional<Mat4> player_pose_;
     std::optional<Mat4> gunman_pose_;
     std::optional<PursuitTracer> pursuit_tracer_;
-    Vec3 chain_position_{};
-    OpeningCar fleeing_, pursuer_, dominique_, bombvan_;
-    Vec3 fleeing_front_wheel_{};
-    Vec3 handoff_position_{};
-    Vec3 courier_start_{};
-    Vec3 opening_crash_position_{};
-    std::vector<Actor> actors_;
-    float seconds_ = 0;
-    float phase_seconds_ = 0;
-    float shot_seconds_ = 0;
-    float chain_approach_seconds_ = 0;
-    float street_seconds_ = 0;
-    float gunman_exit_frame_ = 0;
-    float gunman_exit_distance_ = 0;
-    float next_pursuit_burst_ = 0.55f;
-    float pursuit_tracer_time_ = 0.0f;
-    float canal_start_frame_ = 0.0f;
-    float canal_road_distance_ = 0.0f;
-    float crane_ramp_frame_ = 0.0f;
-    float wheel_hit_at_ = -1;
-    float pursuer_hit_at_ = -1;
-    int ammo_ = kMagazine;
-    bool chain_released_ = false;
-    Phase phase_ = Phase::Wheel;
+    Vec3 front_wheel_{};
+    float seconds_ = 0, clock_ = 0, sim_rate_ = 1;
+    float shot_seconds_ = 0, reload_ = 0;
+    float tracer_time_ = 0, next_burst_ = 1.0f;
+    float crane_ramp_frame_ = 0;
+    float view_yaw_ = -60, view_pitch_ = -20;
+    int fixed_camera_ = -1, car_camera_ = -1;
+    // ECameraLockOn: an element or a trigger, which part of the element (a wheel, a crew member, else the
+    // body), an offset, and the frames the view takes to swing on.
+    int lock_element_ = -1, lock_trigger_ = -1;
+    int lock_wheel_ = 0, lock_crew_ = 0;
+    Vec3 lock_offset_{};                   // up, along the helicopter's nose, to the helicopter's right
+    int lock_frames_ = 0, lock_left_ = 0;
+    Vec3 view_dir_{0, 0, 1};
+    float zoom_ = 0, zoom_target_ = 0, zoom_rate_ = 0;   // ECameraZoom
+    float prompt_seconds_ = 0;             // EButtonMsgOn
+    float helicopter_speed_ = 0;
+    int ammo_ = kMagazine, shots_fired_ = 0, targets_hit_ = 0;
+    bool sniper_view_ = true, chain_released_ = false, failed_ = false;
     Result result_ = Result::Running;
     PadHistory input_{};
 };

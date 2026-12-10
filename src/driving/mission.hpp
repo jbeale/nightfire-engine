@@ -290,10 +290,15 @@ private:
     std::optional<Mat4> paris_van_scene_pose(const AiCar& actor) const;
     void set_paris_actor(int slot, AiRole role, bool active = true);
     void tick_vanquish_script(const Vec3& previous);
-    // The mission's own script (driving/script_runtime), where a mission runs on it. So far: the second Alps
-    // mission from a fresh start, for which AI elements appear, change orders and leave as the script says,
+    // The mission's own script (driving/script_runtime), where a mission runs on it. So far: Paris Prelude's
+    // chase (paris_script.cpp) and the second Alps mission from a fresh start, for which AI elements appear, change orders and leave as the script says,
     // traffic density follows it and its speech streams play. See mission_script.cpp.
     void start_mission_script(int difficulty);
+    // Paris Prelude's chase on the script (paris_script.cpp).
+    void start_paris_script();
+    bool paris_script_event(const ScriptEvent& event, std::string_view name);
+    AiRole paris_role(const AiElement& element, AiRole role) const;
+    float paris_script_time() const;
     void tick_mission_script();
     void event(const ScriptEvent& event, bool immediate) override;
     float target_health(int kind, int ai_element) override;
@@ -339,6 +344,8 @@ private:
     WeaponSet player_weapons_;
     float enemy_rocket_damage_scale_ = 0.60f;
     bool paris_chase_ = false;
+    bool paris_out_of_time_ = false;
+    int difficulty_ = 0;
     int paris_chase_start_ = 0;
     int paris_bridge_ticks_ = -1;
     bool paris_bridge_crossed_ = false;
@@ -348,6 +355,7 @@ private:
     int paris_van_disabled_at_ = -1;
     std::size_t paris_van_route_ = 0;
     float paris_van_distance_ = 0.0f;
+    float paris_van_speed_ = 0.0f;
     std::vector<Trigger> paris_chase_triggers_;
     ScenePath paris_finale_camera_path_;
     ScenePath paris_finale_van_path_;

@@ -152,6 +152,7 @@ uniform vec3 u_fog_color;
 uniform vec4 u_fog_range;
 uniform vec3 u_ambient;
 uniform float u_alpha_ref;
+uniform float u_alpha_max;      // fragments at or above this alpha belong to the batch's solid pass
 uniform float u_fogged;
 uniform float u_min_view_depth;
 uniform float u_underlay_near;
@@ -167,8 +168,8 @@ uniform vec3 u_sled, u_sled_dir;
 uniform bool u_lamp_glow;
 uniform bool u_night;
 uniform int u_street_lamp_count;
-uniform vec4 u_street_lamps[24];   // xyz: source, w: radius squared
-uniform vec3 u_street_colours[24];
+uniform vec4 u_street_lamps[48];   // xyz: source, w: radius squared
+uniform vec3 u_street_colours[48];
 uniform vec4 u_glare_halo, u_glare_spike; // rgb: additive tint, w: size within the billboard
 uniform bool u_water;
 uniform int u_water_surface; // 0: no caustics, 1: solid surface, 2: sand
@@ -284,7 +285,7 @@ void main() {
     if (u_cutout) {
         coverage = clamp((t.a - u_alpha_ref) / max(fwidth(t.a), 0.0001) + 0.5, 0.0, 1.0);
         if (coverage <= 0.0) discard;
-    } else if (t.a < u_alpha_ref) discard;
+    } else if (t.a < u_alpha_ref || t.a >= u_alpha_max) discard;
     if (u_searchlight_beam) {
         float across = abs(2.0 * v_uv.x - 1.0);
         float edge = 1.0 - smoothstep(0.10, 0.99, across);
@@ -502,6 +503,7 @@ SceneRenderer::SceneRenderer(const std::vector<SshFile>& shapes, std::string_vie
     u_glass_normal_ = glGetUniformLocation(program_, "u_glass_normal");
     u_guided_camera_ = glGetUniformLocation(program_, "u_guided_camera");
     u_cutout_ = glGetUniformLocation(program_, "u_cutout");
+    u_alpha_max_ = glGetUniformLocation(program_, "u_alpha_max");
     u_surface_water_ = glGetUniformLocation(program_, "u_surface_water");
     u_time_ = glGetUniformLocation(program_, "u_time");
     u_sun_ = glGetUniformLocation(program_, "u_sun");
@@ -525,6 +527,7 @@ SceneRenderer::SceneRenderer(const std::vector<SshFile>& shapes, std::string_vie
     glUniform3f(u_ambient_, 1.0f, 1.0f, 1.0f);
     glUniform1f(u_sun_, 1.0f);
     glUniform1f(u_gloss_, 1.0f);
+    glUniform1f(u_alpha_max_, 2.0f);
     const std::uint32_t white = 0xFFFFFFFF;
     glGenTextures(1, &white_);
     glBindTexture(GL_TEXTURE_2D, white_);
@@ -754,17 +757,35 @@ void SceneRenderer::set_street_lights(const Vec3& eye, const Vec3& target, std::
         const float d = length(offset);
         const float view = dot(offset, forward) / std::max(d, 0.001f);
         // Keep lights near the scoped surface as well as lights immediately by the camera.
-        return std::max(d - lamp.radius, 0.0f) * (view >= 0.0f ? 1.4f - 0.68f * view : 2.0f);
+        return std::max(d - lamp.radius, 0.0f) * (view >= 0.0f ? 1.4f - 0.68f * view : 1.4f - 0.6f * view);
     };
-    const auto end = std::partial_sort_copy(lamps.begin(), lamps.end(), street_lamps_.begin(), street_lamps_.end(),
-                                           [&](const TrackLamp& a, const TrackLamp& b) { return priority(a) < priority(b); });
-    street_lamp_count_ = std::size_t(end - street_lamps_.begin());
+    // The shader lights with the kStreetLampLimit most relevant lamps. A lamp used to be at full strength
+    // until another displaced it, so the pool of light under it switched off (and one elsewhere on) as the
+    // camera moved: Paris has several hundred lamps and the Alexander bridge alone about forty. Each
+    // lamp now fades out as its rank nears the cut, so entering or leaving the set changes nothing.
+    // Marker glares (no radius) cast no light and no longer take a slot.
+    struct Ranked { float priority; const TrackLamp* lamp; };
+    std::vector<Ranked> ranked;
+    ranked.reserve(lamps.size());
+    glow_lamps_.clear();
+    for (const TrackLamp& lamp : lamps) {
+        if (lamp.radius > 0.0f) ranked.push_back({priority(lamp), &lamp});
+        // Glares are drawn for every lamp in range, not only for those that light the scene.
+        if (std::max(lamp.halo_size, lamp.spike_size) > 0.0f && length(lamp.position - eye) < kGlareRange)
+            glow_lamps_.push_back(lamp);
+    }
+    const std::size_t kept = std::min(ranked.size(), kStreetLampLimit + 1);
+    std::partial_sort(ranked.begin(), ranked.begin() + std::ptrdiff_t(kept), ranked.end(),
+                      [](const Ranked& a, const Ranked& b) { return a.priority < b.priority; });
+    const float cut = ranked.size() > kStreetLampLimit ? ranked[kStreetLampLimit].priority : 0.0f;
+    street_lamp_count_ = std::min(ranked.size(), kStreetLampLimit);
     std::array<std::array<float, 4>, kStreetLampLimit> sources{};
     std::array<Vec3, kStreetLampLimit> colours{};
     for (std::size_t i = 0; i < street_lamp_count_; ++i) {
-        const auto& lamp = street_lamps_[i];
+        const TrackLamp& lamp = *ranked[i].lamp;
+        const float t = cut > 0.0f ? std::clamp((cut - ranked[i].priority) / (0.35f * cut), 0.0f, 1.0f) : 1.0f;
         sources[i] = {lamp.position[0], lamp.position[1], lamp.position[2], lamp.radius * lamp.radius};
-        colours[i] = lamp.colour;
+        colours[i] = lamp.colour * (t * t * (3.0f - 2.0f * t));
     }
     glUseProgram(program_);
     glUniform1i(u_night_, !daylight);
@@ -799,6 +820,10 @@ GLuint SceneRenderer::texture_for(const std::string& shape, const std::vector<co
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(img.width * scale), GLsizei(img.height * scale), 0, GL_RGBA,
                  GL_UNSIGNED_BYTE, replacement.empty() ? img.rgba.data() : replacement.data());
     filter_bound_texture(true);
+    // A blended ("deepA") texture that also has fully opaque texels: see GpuBatch::solid_texels.
+    const auto& texels = replacement.empty() ? img.rgba : replacement;
+    const auto opaque = std::size_t(std::ranges::count_if(texels, [](std::uint32_t px) { return px >> 24 >= 250; }));
+    if (opaque * 32 >= texels.size()) solid_textures_.insert(id);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
     // The painted horizon meets the lower edge of these sky textures.
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
@@ -906,6 +931,8 @@ SceneRenderer::Handle SceneRenderer::upload(const SceneMesh& mesh, const std::ve
         g.reflection_normal = b.reflection_normal;
         g.water_surface = is_water_surface(b.shape) && g.sky_motion == 0;
         if (g.sensor_laser) g.translucent = true;
+        g.solid_texels = g.translucent && !g.sensor_laser && !g.water_surface && g.finish == VehicleFinish::Matte &&
+                         solid_textures_.contains(g.texture);
         gm.batches.push_back(g);
     }
     meshes_.push_back(std::move(gm));
@@ -1005,7 +1032,7 @@ void SceneRenderer::draw_track_props(const Mat4& view_projection, std::span<cons
 
 void SceneRenderer::draw_lamp_glows(const Mat4& view_projection, const Vec3& eye, const Vec3& target,
                                     const Vec3& up, std::span<const Vec3> water_lamps) const {
-    if (!lighting_ || (lamp_count_ == 0 && street_lamp_count_ == 0 && water_lamps.empty())) return;
+    if (!lighting_ || (lamp_count_ == 0 && glow_lamps_.empty() && water_lamps.empty())) return;
     const Mat4 view = drive_view_matrix(eye, target, up);
     const Vec3 right{view[0], view[4], view[8]};
     const Vec3 vertical{view[1], view[5], view[9]};
@@ -1029,15 +1056,13 @@ void SceneRenderer::draw_lamp_glows(const Mat4& view_projection, const Vec3& eye
         glDrawElements(GL_TRIANGLES, quad.count, GL_UNSIGNED_INT, nullptr);
     };
     for (std::size_t i = 0; i < lamp_count_; ++i) draw_glow(closest_lamps_[i], 1.1f, 125.0f);
-    for (std::size_t i = 0; i < street_lamp_count_; ++i) {
-        const auto& lamp = street_lamps_[i];
+    for (const TrackLamp& lamp : glow_lamps_) {
         const float size = std::max(lamp.halo_size, lamp.spike_size);
-        if (size <= 0.0f) continue;
         const auto& halo = lamp.halo_colour;
         const auto& spike = lamp.spike_colour;
         glUniform4f(u_glare_halo_, halo[0], halo[1], halo[2], lamp.halo_size / size);
         glUniform4f(u_glare_spike_, spike[0], spike[1], spike[2], lamp.spike_size / size);
-        draw_glow(lamp.position, size * 0.88f, 205.0f);
+        draw_glow(lamp.position, size * 0.88f, kGlareRange);
     }
     if (!water_lamps.empty()) {
         glUniform4f(u_glare_halo_, 0.14f, 0.53f, 1.0f, 1.0f);
@@ -1067,10 +1092,26 @@ void SceneRenderer::draw(Handle h, const Mat4& view_projection, const Mat4& mode
     // upload order within each pass. Previously every batch drew opaque with a single
     // 0.4 cutout, so translucent water/glass occluded like rock and cutout foliage
     // either leaked or punched holes depending on its texel alpha.
+    //
+    // Between the two, the solid texels of blended batches. Paris binds whole structures (the Alexander
+    // bridge, the mansard roofs, the park walls, lamp posts) to `texalpha=deepA` textures that are mostly
+    // opaque with a soft-edged cutout. Drawn only in the blended pass they wrote no depth, so within such
+    // a batch the deck drew over its own parapet, and whatever was drawn after it (props, cars, glares)
+    // showed through. The original writes depth for them: `deepA` is blending plus an alpha test with
+    // AREF 1 and AFAIL = RGB only (DRIVING.ELF 0x1CD850), so every texel with any alpha writes Z. Here only
+    // the nearly opaque texels do, as blended batches are drawn after the opaque world, not in the
+    // authored order; the soft edges are left to the last pass.
+    constexpr float kSolidAlpha = 0.9f;
     const GpuMesh& mesh = meshes_[h.id];
-    for (int pass = 0; pass < 2; ++pass) {
+    const bool split = h.id != underwater_beam_.id || !water_textures_[0];
+    GLint depth_func = GL_LESS;
+    glGetIntegerv(GL_DEPTH_FUNC, &depth_func);
+    for (int pass = 0; pass < 3; ++pass) {
+        // Blended layers lying in the same plane (a decal on a blended wall) must not reject each other.
+        if (pass == 1) glDepthFunc(GL_LEQUAL);
         for (const GpuBatch& b : mesh.batches) {
-            if ((b.translucent ? 1 : 0) != pass) continue;
+            const bool solid = split && b.solid_texels;
+            if (pass == 0 ? b.translucent : pass == 1 ? !solid : !b.translucent) continue;
             glBindTexture(GL_TEXTURE_2D, b.texture);
             glBindVertexArray(b.vao);
             glUniform1f(u_fogged_, b.fogged ? 1.0f : 0.0f);
@@ -1089,13 +1130,15 @@ void SceneRenderer::draw(Handle h, const Mat4& view_projection, const Mat4& mode
             if (b.translucent) {
                 glEnable(GL_BLEND);
                 glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-                glDepthMask(GL_FALSE);
+                glDepthMask(pass == 1 ? GL_TRUE : GL_FALSE);
                 // Tinted glass/water blends whole; only opaque cutout foliage discards.
-                glUniform1f(alpha_ref, 0.02f);
+                glUniform1f(alpha_ref, pass == 1 ? kSolidAlpha : 0.02f);
+                glUniform1f(u_alpha_max_, pass == 2 && solid ? kSolidAlpha : 2.0f);
             } else {
                 glDisable(GL_BLEND);
                 glDepthMask(GL_TRUE);
                 glUniform1f(alpha_ref, b.alpha_test ? 0.5f : 0.0f);
+                glUniform1f(u_alpha_max_, 2.0f);
             }
             // Cut-out foliage and fences under MSAA: coverage smooths the 0.5 contour.
             const bool cutout = gl::alpha_to_coverage() && b.alpha_test && !b.translucent;
@@ -1105,6 +1148,8 @@ void SceneRenderer::draw(Handle h, const Mat4& view_projection, const Mat4& mode
             glDrawElements(GL_TRIANGLES, b.count, GL_UNSIGNED_INT, nullptr);
         }
     }
+    glDepthFunc(GLenum(depth_func));
+    glUniform1f(u_alpha_max_, 2.0f);
     glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
     glUniform1i(u_cutout_, 0);
     glUniform1i(u_surface_water_, 0);

@@ -189,6 +189,7 @@ Mission::Mission(DrivingLevel& level, const std::string& car, bool alpine_gunner
       road_(data_.route.empty() ? RoadNetwork::build(data_.road) : RoadNetwork::build_route(data_.route)),
       session_(level, car.empty() ? player_car_for(level.desc().viv, data_) : car),
       player_weapons_(player_weapon_spec(level, session_.car()), 150.0f) {
+    difficulty_ = difficulty;
     if (level.desc().viv == "MIS13A") {
         constexpr std::array scales{0.30f, 0.45f, 0.60f};
         enemy_rocket_damage_scale_ = scales[std::clamp(difficulty, 0, 2)];
@@ -381,7 +382,7 @@ Mission::Mission(DrivingLevel& level, const std::string& car, bool alpine_gunner
             const auto fleeing = std::ranges::find(ai_, ParisIntro::kFleeingCarSlot, &AiCar::roster_slot);
             const Vec3 front_wheel = fleeing == ai_.end() ? Vec3{0.91f, -0.51f, 1.47f}
                 : fleeing->driver->vehicle().wheel_hub(1);
-            paris_intro_ = std::make_unique<ParisIntro>(level_.carp(), data_, session_.collision(), front_wheel);
+            paris_intro_ = std::make_unique<ParisIntro>(level_.carp(), data_, session_.collision(), front_wheel, difficulty);
             objective_ = paris_intro_->objective();
         }
         else start_paris_chase();
@@ -493,6 +494,31 @@ int Mission::car_model(const std::string& car) {
             m.body = build_bound_vehicle_body(carp, aircraft, car == "ultralight" ? 17 : 16);
         } else if (bound_wheels) {
             m.wheels = bind_car_wheels(carp, parts);
+            // Part 0 is the shell with the engine bay open. The bonnet, boot lid and glass are separate parts
+            // of the bind table: assemble every bound part that is not a wheel or hub, in part 0's frame.
+            std::vector<int> left_out;
+            for (const VehiclePart& p : parts)
+                if (p.id != 0 && is_wheel_part(p.mesh, true)) left_out.push_back(p.id);
+            // Part 8 of the Paris cars is the shattered glass, drawn over the panes of part 2 when left in.
+            // (Seen on the saloon and the blue hatchback; inferred for the rest of MIS01.)
+            if (level_.desc().viv == "MIS01") left_out.push_back(8);
+            const auto shell = std::ranges::find(parts, 0, &VehiclePart::id);
+            const CarpEntry* table = carp.find("in", 0);
+            SceneMesh assembled = build_bound_vehicle_body(carp, parts, 0x40, left_out);
+            if (shell != parts.end() && table && !assembled.batches.empty()) {
+                const Bytes binds = carp.payload(*table);
+                for (std::size_t i = 0; i < table->count && (i + 1) * 64 <= binds.size(); ++i) {
+                    const Bytes record = binds.subspan(i * 64, 64);
+                    if (load<std::uint16_t>(record, 30) != 0x6173 || load<std::uint16_t>(record, 28) != 0) continue;
+                    const Vec3 origin{load<float>(record, 48), load<float>(record, 52), load<float>(record, 56)};
+                    for (MeshBatch& batch : assembled.batches)
+                        for (MeshVertex& v : batch.vertices)
+                            for (int a = 0; a < 3; ++a) v.pos[a] -= origin[a];
+                    for (int a = 0; a < 3; ++a) m.half[a] = (shell->mesh.max[a] - shell->mesh.min[a]) / 2;
+                    m.body = std::move(assembled);
+                    break;
+                }
+            }
         }
         int wheels = 0;
         for (VehiclePart& p : parts) {
@@ -968,6 +994,13 @@ void Mission::tick(const PadState& pad) {
     if (tick_descent_scene(pad)) return;
     if (paris_intro_ && paris_intro_->active()) {
         const auto result = paris_intro_->tick(pad, sfx_);
+        if (paris_intro_->failed()) {
+            // The ride's own ways to fail: a shot not taken in time, Dominique's car lost.
+            state_ = MissionState::Lost;
+            banner_ = "MISSION FAILED";
+            hud_.lost = true;
+            hud_.banner = banner_;
+        }
         if (result == ParisIntro::Result::Complete) start_paris_chase();
         return;
     }
@@ -1032,6 +1065,7 @@ void Mission::tick(const PadState& pad) {
         tick_mission_script();
     }
     if (paris_chase_) tick_paris_chase(before_motion);
+    if (paris_chase_ && script_) tick_mission_script();
     if (level_.desc().viv == "MIS4" || paris_chase_) tick_q_smoke();
     tick_districts();
     tick_recoveries();
@@ -2515,6 +2549,8 @@ void Mission::tick_weapons(float now) {
                     a.driver->weapons().emp_hit(4.0f);
                     if (paris_chase_ && a.roster_slot == 1 && paris_van_disabled_at_ < 0) {
                         paris_van_disabled_at_ = ticks_;
+                        // Programmer event 0: the EMP reaching a `paris_bombvan` (0x18acfc).
+                        if (script_) script_->raise_programmer_event(0);
                         objective_ = "Bomb van disabled";
                         message(objective_, 3.0f);
                     }
@@ -2552,6 +2588,9 @@ void Mission::tick_weapons(float now) {
                     if (z.kind == GadgetKind::Smoke) a.driver->weapons().in_smoke = true;
                     if (z.kind == GadgetKind::Oil) a.driver->weapons().in_oil = true;
                     if (q_smoke && !paris_chase_) vanquish_smoke_hit(a);
+                    // Programmer event 17 (raised at 0x1318dc, taken to be a pursuer caught in the smoke).
+                    if (q_smoke && paris_chase_ && script_ && a.driver->role() == AiRole::Pursuer)
+                        script_->raise_programmer_event(17);
                 }
             }
         }

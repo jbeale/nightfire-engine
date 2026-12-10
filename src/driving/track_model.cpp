@@ -64,6 +64,13 @@ struct ChainData {
 struct ChainState {
     std::string shape;
     bool textured = true, alpha_test = false, translucent = false, triangle_list = false;
+    // `modify=...;alphatest=off;texalpha=deepA`: opaque, the alpha channel is the mask of the modifier's own
+    // pass (low alpha = lit sign face, lamp bulb, glossy pane), not coverage. DRIVING.ELF's state parser:
+    // `alphatest=off` clears TEST.ATE (0x1CD7F8) and `texalpha` returns untouched when ATE is clear
+    // (0x1CD850), so `deepA` never turns blending on; `glaregen` also clears PRIM.ABE itself (0x1CDD58).
+    // `translucent` stays set because the vehicle code reads it; a track decoder clears it
+    // (Decoder::mask_alpha_is_opaque).
+    bool alpha_mask = false;
 };
 
 void update_primitive_state(ChainState& state, std::string_view symbol) {
@@ -73,6 +80,8 @@ void update_primitive_state(ChainState& state, std::string_view symbol) {
                        symbol.find("texalpha=1bitA") != std::string_view::npos;
     state.translucent = !state.alpha_test && symbol.find("texalpha=deepA") != std::string_view::npos;
     state.triangle_list = symbol.find("primtype=trilist") != std::string_view::npos;
+    state.alpha_mask = symbol.find("modify=") != std::string_view::npos &&
+                       symbol.find("alphatest=off") != std::string_view::npos;
 }
 
 bool chain_fits_article(const ChainData& chain, const Article& article, bool mirror_depth = false) {
@@ -119,6 +128,7 @@ struct Decoder {
     const std::unordered_map<std::uint32_t, ChainState>& state_of;   // chain object -> bound material state
     float uv_scale;
     bool linked_geometry = false;
+    bool mask_alpha_is_opaque = false;   // track scenery: see ChainState::alpha_mask
 
     std::optional<std::size_t> geometry_tag(std::uint32_t chain) const {
         const auto primitive = u32(elf, chain);
@@ -282,7 +292,7 @@ struct Decoder {
         if (const auto it = state_of.find(chain); it != state_of.end()) {
             if (it->second.textured) out.shape = it->second.shape;
             out.alpha_test = it->second.alpha_test;
-            out.translucent = it->second.translucent;
+            out.translucent = it->second.translucent && !(mask_alpha_is_opaque && it->second.alpha_mask);
             out.triangle_list = it->second.triangle_list;
         }
         return true;
@@ -454,8 +464,8 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
     // has been checked.
     const bool all_linked = draw_lists == TrackDrawLists::PrimitiveNames &&
                             extras && article_by_name.contains("sky01_G");
-    const Decoder dec{elf, state_of, kTrackUvScale, draw_lists == TrackDrawLists::LinkedDescriptors || all_linked};
-    const Decoder linked{elf, state_of, kTrackUvScale, true};
+    const Decoder dec{elf, state_of, kTrackUvScale, draw_lists == TrackDrawLists::LinkedDescriptors || all_linked, true};
+    const Decoder linked{elf, state_of, kTrackUvScale, true, true};
     if (extras && !authored_draw_lists && !all_linked) {
         // A terrain model's first geometry packet can carry the preceding
         // model's GeoPrim name. Use the order in the ELF and the two CARP
@@ -666,10 +676,29 @@ SceneMesh build_track_scene(const CarpFile& carp, const ElfImage& elf, std::span
         // lost that top to the bounds check, and drew a barrel's packet as sky.
         const bool sky_model = extras && !authored_draw_lists && a.name.starts_with("sky");
         const Decoder& decoder = models_with_draw_lists.contains(chains->first) || sky_model ? linked : dec;
-        for (std::uint32_t chain : chains->second) {
+        for (const std::uint32_t& chain : chains->second) {
             ChainData cd;
             const bool island_cliff = a.name.starts_with("JA_Bcliff");
             if (decoder.decode(chain, cd, island_cliff ? part : -1)) {
+                if (cd.triangle_list && cd.strips.size() > 1 &&
+                    std::ranges::any_of(cd.strips, [](const auto& run) { return (run.second - run.first) % 3 != 0; })) {
+                    // Strip runs that are not whole triangles, under a triangle-list state: the state is not
+                    // this packet's. A packet with no state symbol of its own is given the state of the
+                    // packet before it in the list, which is wrong here: the lit Paris trees list a strip
+                    // of branches between two lists of fairy lights and carry one strip and one list
+                    // state (a cliff of the race track is another case). Read as a list the branches were
+                    // a fan of stray triangles. Take the nearest earlier strip state of the model. (How
+                    // the game itself pairs them is not known.)
+                    cd.triangle_list = false;
+                    for (auto earlier = &chain; earlier != chains->second.data();) {
+                        const auto donor = state_of.find(*--earlier);
+                        if (donor == state_of.end() || donor->second.triangle_list) continue;
+                        cd.shape = donor->second.textured ? donor->second.shape : std::string();
+                        cd.alpha_test = donor->second.alpha_test;
+                        cd.translucent = donor->second.translucent && !donor->second.alpha_mask;
+                        break;
+                    }
+                }
                 // BadShapeReference is shipped in the large coast-cliff
                 // packets. Use the matching rock material from the adjacent
                 // custom coast sections, keeping the authored UVs and tint.

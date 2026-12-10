@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -77,6 +78,8 @@ private:
         GLuint vao, vbo, ebo; GLsizei count; GLuint texture;
         bool alpha_test, translucent, fogged, sand, sensor_laser;
         bool water_surface = false;   // river / pool / sea: drawn with the animated surface-water shading
+        // Blended batch whose texture is mostly opaque: its opaque texels are drawn with depth writes.
+        bool solid_texels = false;
         int sky_motion = 0;
         VehicleFinish finish = VehicleFinish::Matte;
         Vec3 reflection_normal{};
@@ -95,6 +98,7 @@ private:
     std::map<std::string_view, Handle> pickup_meshes_;
     std::array<Handle, 2> projectile_meshes_{};
     std::map<std::pair<const SshFile*, std::size_t>, GLuint> textures_;
+    std::set<GLuint> solid_textures_;   // textures with a share of fully opaque texels
     GLuint program_ = 0, white_ = 0;
     bool lighting_ = false, enhanced_ = false;
     std::optional<Handle> sun_world_;
@@ -110,7 +114,8 @@ private:
     std::array<GLint, 12> u_lamps_{};
     std::array<Vec3, 12> closest_lamps_{};
     std::size_t lamp_count_ = 0;
-    static constexpr std::size_t kStreetLampLimit = 24;
+    static constexpr std::size_t kStreetLampLimit = 48;
+    static constexpr float kGlareRange = 205.0f;   // the glare sprite has faded out by here
     GLint u_night_ = -1, u_street_lamp_count_ = -1, u_street_lamps_ = -1, u_street_colours_ = -1;
     GLint u_glare_halo_ = -1, u_glare_spike_ = -1;
     GLint u_water_ = -1, u_water_surface_ = -1, u_water_layers_ = -1, u_water_axis_ = -1, u_water_time_ = -1;
@@ -124,9 +129,10 @@ private:
     int reflection_face_ = 6;
     bool reflection_ready_ = false;
     Vec3 reflection_origin_{};
+    GLint u_alpha_max_ = -1;
     GLint u_guided_camera_ = -1, u_cutout_ = -1, u_surface_water_ = -1, u_time_ = -1;
     Handle underwater_beam_{};
-    std::array<TrackLamp, kStreetLampLimit> street_lamps_{};
+    std::vector<TrackLamp> glow_lamps_;   // lamps whose glare is in range this frame
     std::size_t street_lamp_count_ = 0;
 };
 

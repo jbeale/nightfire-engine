@@ -581,6 +581,11 @@ int Vehicle::add_wheel_forces(const DriveCommand& cmd_in, const Axes& steered) {
             if (cmd.wheelspin && rear) {
                 f_lat *= P.handbrake_rw_fric_scale;
                 d = d * P.handbrake_rw_fric_scale;
+                // Spinning wheels are driven WS_ACCEL (30) times as hard. Unbounded, that throws the car
+                // from rest to 50 km/h in two ticks whenever the throttle opens while it rolls backwards or
+                // is on full lock. The tyre's friction limit bounds the sideways force above; the port
+                // bounds the drive by it too. (Whether the original does is not read.)
+                drive = std::clamp(drive, -limit, limit);
             }
 
             Vec3 force{0, 0, 0};

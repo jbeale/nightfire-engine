@@ -1,608 +1,731 @@
 #include "driving/paris_intro.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdlib>
+#include <map>
+#include <string>
 #include <string_view>
 
-#include "driving/paris_audio.hpp"
+#include "driving/event_names.hpp"
 #include "driving/track_collision.hpp"
 #include "driving/vehicle_params.hpp"
 
 namespace nf::driving {
 namespace {
 
-constexpr int kFleeingCar = ParisIntro::kFleeingCarSlot;
-constexpr int kFollowingCar = 3;
-constexpr int kOpeningBombVan = 10;
-constexpr int kGunmanCar = 5;
-constexpr int kCanalPursuer = 13;
-constexpr int kCrashCourier = 14;
-constexpr int kDominiqueStreet = 23;
-constexpr int kDominiqueConstruction = 8;
-constexpr int kFirstConstructionPursuer = 6;
-constexpr int kSecondConstructionPursuer = 7;
-constexpr int kChainElement = 712;
-constexpr int kHandoffElement = 688;
-constexpr int kRetryDialogueElement = 717;
-constexpr std::size_t kOpeningCrashCameraOffset = 128;  // el713 links Cams::128.
-constexpr std::size_t kChainFailCameraOffset = 384;  // el721 links Cams::384.
-constexpr std::size_t kStreetRejoinCameraOffset = 576;  // el750 links Cams::576.
-constexpr float kWheelReaction = 2.8f;
-constexpr float kWheelWindow = 14.0f;
-constexpr float kOpeningCrash = 2.2f;
-constexpr float kOpeningFlightStart = 19.0f;
-constexpr float kOpeningFlightEnd = 215.0f;
-constexpr float kOpeningFlightRate = 22.5f;
-constexpr float kOpeningRoadEnd = (kOpeningFlightEnd - kOpeningFlightStart) / kOpeningFlightRate;
-constexpr float kStreetCut = 4.0f;
-constexpr float kCanalFlightRate = 45.0f;
-constexpr float kCanalActorSpeed = 51.0f;
-constexpr float kCanalLastFrame = 1070.0f;
-constexpr float kTurnCut = 2.2f;
-constexpr float kGunmanFlyover = 5.4f;
-constexpr float kGunmanScopeSettle = 0.55f;
-constexpr float kConstructionRate = 30.0f * 0.85f;
-constexpr float kChainSceneRate = 30.0f * 0.65f;
-constexpr float kChainApproach = 3.1f;
-constexpr float kChainCrashFrame = 27.0f;
-constexpr float kChainWindow = 7.5f;
+// The AI elements the ride uses: Dominique's car on the quay (23) and at the building site (8) and in the
+// street (9), the bomb van (10), the courier truck (14) and the pursuers.
+constexpr std::array kRideElements{3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 16, 17, 23};
+constexpr int kDominiqueQuay = 23, kDominiqueSite = 8;
+constexpr int kStartTrigger = 685;          // el#686: the player onto path_Helicopter02
+constexpr float kChassis = 0.73f;           // a car's origin above the road
+constexpr Vec3 kDoor{-1.15f, 0.35f, 0.2f};  // the rifle's place in the helicopter
+constexpr std::uint32_t kBlow = 0x574f4c42, kEmpt = 0x54504d45;   // "BLOW" == "OUT", "EMPT" == 'Y'
+constexpr float kWideFov = 0.80f, kScopeFov = 0.12f;   // the scope's field of view is the port's
+// One rifle shot. Not read from the weapon table: it has to kill a gunman (10 to 49 points) and the weak car
+// the script waits to see destroyed (element 17, 49 points) and leave a 99-point car running.
+constexpr float kRifleDamage = 50.0f;
+constexpr Vec3 kGunmanSeat{0, 0.52f, -0.1f};   // where the gunman's figure is set in his car
+constexpr float kGunmanChest = 0.35f;          // his chest above that, as the figure is drawn
 
 Vec3 position(const Mat4& pose) { return {pose[12], pose[13], pose[14]}; }
 
-Mat4 body_pose(const Mat4& path) {
-    // CARP scene tracks drive along local +X. Assembled vehicle meshes face local +Z.
-    return {-path[8], -path[9], -path[10], 0,
-            path[4], path[5], path[6], 0,
-            path[0], path[1], path[2], 0,
-            path[12], path[13], path[14], 1};
-}
-
-Mat4 road_car(const Vec3& pos, const Vec3& direction) {
-    return {direction[2], 0, -direction[0], 0, 0, 1, 0, 0,
-            direction[0], 0, direction[2], 0, pos[0], pos[1], pos[2], 1};
-}
-
-CameraPose authored_camera(const ScenePath& path, float frame) {
-    const Mat4 pose = path.pose(frame);
-    const Vec3 eye = position(pose);
-    return {.eye = eye, .target = eye + Vec3{pose[0], pose[1], pose[2]},
-            .up = {pose[4], pose[5], pose[6]}, .fovy = 0.79f};
-}
-
-CameraPose fixed_camera(const CarpFile& carp, std::size_t offset) {
-    for (const CarpEntry* entry : carp.find("Cams")) {
-        const Bytes bytes = carp.payload(*entry, entry->size);
-        if (offset > bytes.size() || bytes.size() - offset < 64) continue;
-        const auto vector = [&](std::size_t column) {
-            const std::size_t p = offset + column * 16;
-            return Vec3{load<float>(bytes, p), load<float>(bytes, p + 4), load<float>(bytes, p + 8)};
-        };
-        const Vec3 eye = vector(3);
-        return {.eye = eye, .target = eye + vector(2), .up = vector(1), .fovy = 0.79f};
-    }
-    throw FormatError("Paris tutorial camera missing");
-}
-
-Vec3 unit(const Vec3& value) {
+Vec3 unit(const Vec3& value, const Vec3& otherwise = {0, 0, 1}) {
     const float magnitude = length(value);
-    return magnitude > 0.0001f ? value * (1.0f / magnitude) : Vec3{0, 0, 1};
+    return magnitude > 0.0001f ? value * (1.0f / magnitude) : otherwise;
 }
 
-float opening_cruise_speed(const CarpFile& carp, const AiSpawn& spawn) {
-    constexpr std::string_view controller_prefix = "CARP::<<Map>>::{AICo}::";
-    if (!spawn.link.starts_with(controller_prefix)) throw FormatError("Paris opening controller missing");
-    const auto controller = std::stoul(spawn.link.substr(controller_prefix.size()));
-    for (const CarpEntry* entry : carp.find("AICo")) {
-        const Bytes bytes = carp.payload(*entry, entry->size);
-        if (controller > bytes.size() || bytes.size() - controller < 160) continue;
-        // The live opening controllers share a nominal 20 m/s set point (+0x60).
-        const float speed = load<float>(bytes, controller + 0x60);
-        if (std::isfinite(speed) && speed > 0.0f) return speed;
-    }
-    throw FormatError("Paris opening controller data missing");
+Vec3 flat(const Vec3& value) { return {value[0], 0, value[2]}; }
+
+// CARP scene tracks drive along local +X. Assembled vehicle meshes face local +Z.
+Mat4 body_pose(const Mat4& path) {
+    return {-path[8], -path[9], -path[10], 0, path[4], path[5], path[6], 0,
+            path[0], path[1], path[2], 0, path[12], path[13], path[14], 1};
+}
+
+// A car at `pos` facing `forward`, which may slope.
+Mat4 road_car(const Vec3& pos, const Vec3& forward) {
+    const Vec3 right = unit({forward[2], 0, -forward[0]}, {1, 0, 0});
+    const Vec3 up = cross(forward, right);
+    return {right[0], right[1], right[2], 0, up[0], up[1], up[2], 0,
+            forward[0], forward[1], forward[2], 0, pos[0], pos[1], pos[2], 1};
+}
+
+CameraPose path_camera(const Mat4& pose) {
+    const Vec3 eye = position(pose);
+    return {.eye = eye, .target = eye + Vec3{pose[0], pose[1], pose[2]}, .up = {pose[4], pose[5], pose[6]}, .fovy = 0.79f};
+}
+
+// The index a `{Cams}::<offset>` reference names.
+int record_index(const std::string& text, int stride) {
+    const auto at = text.rfind("::");
+    return at == std::string::npos ? -1 : int(std::strtoul(text.c_str() + at + 2, nullptr, 10)) / stride;
 }
 
 }  // namespace
 
-void ParisIntro::PursuitRoad::add(const Vec3& p) {
-    if (keys.empty()) {
-        keys.push_back({p, 0.0f});
-        return;
+Vec3 ParisIntro::Route::point(float along) const {
+    const auto upper = std::ranges::upper_bound(distances, along);
+    const auto k = std::clamp<std::size_t>(std::size_t(upper - distances.begin()), 1, points.size() - 1);
+    const float ratio = std::clamp((along - distances[k - 1]) / (distances[k] - distances[k - 1]), 0.0f, 1.0f);
+    return points[k - 1] + (points[k] - points[k - 1]) * ratio;
+}
+
+float ParisIntro::Route::speed(float along) const {
+    const auto upper = std::ranges::upper_bound(distances, along);
+    return speeds[std::clamp<std::size_t>(std::size_t(upper - distances.begin()), 1, points.size() - 1) - 1];
+}
+
+float ParisIntro::Route::project(const Vec3& p, float* side, float* off) const {
+    float best = 1e30f, along = 0, right = 0;
+    for (std::size_t i = 0; i + 1 < points.size(); ++i) {
+        const Vec3 span = points[i + 1] - points[i];
+        const float t = std::clamp(dot(p - points[i], span) / dot(span, span), 0.0f, 1.0f);
+        const Vec3 away = p - (points[i] + span * t);
+        // Height counts double: the upper street runs beside the quay.
+        const float d = away[0] * away[0] + 4.0f * away[1] * away[1] + away[2] * away[2];
+        if (d >= best) continue;
+        best = d;
+        along = distances[i] + (distances[i + 1] - distances[i]) * t;
+        const Vec3 forward = unit(flat(span));
+        right = dot(flat(away), Vec3{forward[2], 0, -forward[0]});
     }
-    const float step = length(p - keys.back().position);
-    if (step > 0.01f) keys.push_back({p, keys.back().distance + step});
+    if (side) *side = right;
+    if (off) *off = std::sqrt(best);
+    return along;
 }
 
-Vec3 ParisIntro::PursuitRoad::point(float along) const {
-    const auto upper = std::ranges::upper_bound(keys, along, {}, &Key::distance);
-    const auto next = std::clamp(upper, keys.begin() + 1, keys.end() - 1);
-    const auto& a = *(next - 1);
-    const auto& b = *next;
-    const auto ratio = std::clamp((along - a.distance) / (b.distance - a.distance), 0.0f, 1.0f);
-    return a.position + (b.position - a.position) * ratio;
-}
-
-Mat4 ParisIntro::PursuitRoad::car(float along, float lane, const TrackCollision* collision) const {
-    along = std::clamp(along, 0.0f, keys.back().distance);
-    const Vec3 offset = point(along + 3.0f) - point(along - 3.0f);
-    const Vec3 forward = unit({offset[0], 0, offset[2]});
-    const Vec3 right{forward[2], 0, -forward[0]};
-    const Vec3 center = point(along);
-    if (collision) {
-        // The quay is narrow against the canal. Respect its collision deck even
-        // where the next route key and lateral lane offset cross the embankment.
-        for (const float width : {1.0f, 0.5f, 0.0f}) {
-            Vec3 p = center + right * (lane * width);
-            GroundHit ground;
-            if (collision->ground_below(p + Vec3{0, 2.5f, 0}, ground) && ground.surface != Surface::Water &&
-                std::abs(p[1] - (ground.point[1] + 0.73f)) < 0.95f) {
-                p[1] = ground.point[1] + 0.73f;
-                return road_car(p, forward);
+ParisIntro::ParisIntro(const CarpFile& carp, const MissionData& data, const TrackCollision& collision, Vec3 front_wheel,
+                       int difficulty)
+    : script_(carp), scene_(carp, [](const AiElement&) { return false; }), collision_(collision),
+      front_wheel_(front_wheel) {
+    // The roads the cars drive. A road segment (`rs`) joins two `rn` nodes (word +12: low half, high half),
+    // which `data.route` holds in order; segments with flag 0x8 (+80) carry a route tag (byte +90) and the
+    // speed recorded for them (+76). A tag's segments fall into separate runs (the quay, the street down to
+    // the building site, the site's ramp), so each run is kept as its own route.
+    {
+        struct Segment { std::size_t a, b; float speed; };
+        std::map<int, std::vector<Segment>> tagged;
+        for (const CarpEntry* entry : carp.find("rs")) {
+            const Bytes bytes = carp.payload(*entry, entry->size ? entry->size : 100);
+            if (bytes.size() < 92 || !(load<std::uint32_t>(bytes, 80) & 8)) continue;
+            const auto nodes = load<std::uint32_t>(bytes, 12);
+            const std::size_t from = nodes & 0xffff, to = nodes >> 16;
+            if (from < data.route.size() && to < data.route.size())
+                tagged[load<std::uint8_t>(bytes, 90)].push_back({from, to, load<float>(bytes, 76)});
+        }
+        for (const auto& [id, segments] : tagged) {
+            std::map<std::size_t, const Segment*> leaving;
+            std::vector<bool> entered(data.route.size(), false);
+            for (const Segment& segment : segments) leaving[segment.a] = &segment, entered[segment.b] = true;
+            for (const Segment& first : segments) {
+                if (entered[first.a]) continue;
+                Route route;
+                route.id = id;
+                route.points.push_back(data.route[first.a]);
+                route.distances.push_back(0);
+                for (const Segment* at = &first; at && route.points.size() <= segments.size();) {
+                    const float step = length(data.route[at->b] - route.points.back());
+                    if (step > 0.01f) {
+                        route.points.push_back(data.route[at->b]);
+                        route.distances.push_back(route.distances.back() + step);
+                        route.speeds.push_back(at->speed);
+                    }
+                    const auto next = leaving.find(at->b);
+                    at = next == leaving.end() ? nullptr : next->second;
+                }
+                if (route.points.size() >= 2) routes_.push_back(std::move(route));
             }
         }
-        return road_car(center, forward);
+        if (routes_.empty()) throw FormatError("Paris ride roads missing");
     }
-    return road_car(center + right * lane, forward);
-}
 
-float ParisIntro::PursuitRoad::distance_at_x(float x) const {
-    for (auto next = keys.begin() + 1; next != keys.end(); ++next) {
-        const auto& a = *(next - 1);
-        if (x < next->position[0]) continue;
-        const float width = a.position[0] - next->position[0];
-        if (width <= 0.001f) continue;
-        const float progress = std::clamp((a.position[0] - x) / width, 0.0f, 1.0f);
-        return std::lerp(a.distance, next->distance, progress);
+    for (const CarpEntry* entry : carp.find("Cams")) {
+        const Bytes bytes = carp.payload(*entry, entry->size);
+        for (std::size_t k = 0; k + 64 <= bytes.size(); k += 64) {
+            const auto row = [&](std::size_t r) {
+                return Vec3{load<float>(bytes, k + r * 16), load<float>(bytes, k + r * 16 + 4), load<float>(bytes, k + r * 16 + 8)};
+            };
+            cameras_.push_back({.eye = row(3), .target = row(3) + row(2), .up = row(1), .fovy = 0.79f});
+        }
     }
-    return keys.back().distance;
-}
 
-ParisIntro::ParisIntro(const CarpFile& carp, const MissionData& data, const TrackCollision& collision, Vec3 front_wheel)
-    : flight_(ScenePath::load(carp, "path_Helicopter02")),
-      flight_out_(ScenePath::load(carp, "path_Helicopter02_1")),
-      collision_(collision),
-      camera1_(ScenePath::load(carp, "path_Camera01SEQ1")),
-      camera2_(ScenePath::load(carp, "path_Camera01SEQ2")),
-      camera3_(ScenePath::load(carp, "path_Camera01SEQ3")),
-      camera3_seen_from_street_(ScenePath::load(carp, "path_Camera02SEQ3")),
-      camera3_seen_from_crane_(ScenePath::load(carp, "path_Camera03SEQ3")),
-      camera4_(ScenePath::load(carp, "path_Camera01SEQ4")),
-      hench1_(ScenePath::load(carp, "path_STDHenchmenSEQ1")),
-      hench1_second_(ScenePath::load(carp, "path_STDHenchmen2SEQ1")),
-      hench2_(ScenePath::load(carp, "path_STDHenchmenSEQ2")),
-      hench3_(ScenePath::load(carp, "path_STDHenchmen01SEQ3")),
-      hench3_second_(ScenePath::load(carp, "path_STDHenchmen02SEQ3")),
-      hench4_(ScenePath::load(carp, "path_STDHenchmenSEQ4")),
-      cobra2_(ScenePath::load(carp, "path_STDParisCobraSEQ2")),
-      cobra3_(ScenePath::load(carp, "path_STDParisCobraSEQ3")),
-      chain_fail_camera_(fixed_camera(carp, kChainFailCameraOffset)),
-      opening_crash_camera_(fixed_camera(carp, kOpeningCrashCameraOffset)),
-      street_rejoin_camera_(fixed_camera(carp, kStreetRejoinCameraOffset)), fleeing_front_wheel_(front_wheel) {
-    for (const int slot : {kFleeingCar, kFollowingCar, kOpeningBombVan, kGunmanCar, kCanalPursuer, kCrashCourier,
-                           kDominiqueStreet, kDominiqueConstruction,
-                           kFirstConstructionPursuer, kSecondConstructionPursuer}) {
-        const auto spawn = std::ranges::find(data.ai, slot, &AiSpawn::roster_slot);
-        if (spawn == data.ai.end()) throw FormatError("Paris tutorial vehicle missing");
-        actors_.push_back({.roster_slot = slot});
-        if (slot == kCrashCourier) courier_start_ = spawn->pos;
-        OpeningCar* opening = nullptr;
-        if (slot == kFleeingCar) opening = &fleeing_;
-        if (slot == kFollowingCar) opening = &pursuer_;
-        if (slot == kDominiqueStreet) opening = &dominique_;
-        if (slot == kOpeningBombVan) opening = &bombvan_;
-        if (opening) *opening = {spawn->pos, opening_cruise_speed(carp, *spawn)};
+    for (const int index : kRideElements) {
+        const AiElement* element = scene_.ai().element(index);
+        if (!element) throw FormatError("Paris ride vehicle missing");
+        Car car;
+        car.element = index;
+        // A gunman rides at a window (seat 3) or the sunroof (seat 4); Dominique's car lists its driver.
+        car.crew = !element->crew.empty() && (element->crew.front().seat == 3 || element->crew.front().seat == 4);
+        car.health = element->health > 0 ? element->health : 100.0f;
+        car.crew_health = car.crew ? element->crew.front().health : 0.0f;
+        car.pose = road_car(element->position + Vec3{0, kChassis, 0}, unit(flat(element->forward)));
+        cars_.push_back(car);
+        actors_.push_back({.roster_slot = index});
     }
-    // el768 stages Dominique, the van and the silver pursuer. The lower-quay
-    // road keys join the ramp to the first authored SEQ2 position.
-    if (data.route.size() <= 613) throw FormatError("Paris tutorial pursuit road missing");
-    for (std::size_t key = 543; key <= 613; ++key) canal_road_.add(data.route[key]);
-    canal_road_.add(position(cobra2_.pose(0.0f)));
-    turn_exit_road_.add(position(hench2_.pose(hench2_.end_frame())));
-    for (std::size_t key : {434, 435, 381, 382, 384, 386}) turn_exit_road_.add(data.route[key]);
-    turn_exit_road_.add(position(cobra3_.pose(0.0f)));
-    const auto chain = std::ranges::find(data.triggers, kChainElement, &Trigger::element);
-    if (chain == data.triggers.end() || chain->radius <= 0) throw FormatError("Paris tutorial chain target missing");
-    chain_position_ = chain->pos;
-    const auto handoff = std::ranges::find(data.triggers, kHandoffElement, &Trigger::element);
-    if (handoff == data.triggers.end()) throw FormatError("Paris chase start missing");
-    handoff_position_ = handoff->pos;
-    const auto crash = std::ranges::find(data.triggers, kRetryDialogueElement, &Trigger::element);
-    if (crash == data.triggers.end()) throw FormatError("Paris missed-shot crash trigger missing");
-    opening_crash_position_ = crash->pos + Vec3{0, 0.73f, 0};
-    canal_start_frame_ = kOpeningFlightEnd;
-    sample();
+    script_.set_difficulty(std::clamp(difficulty, 0, 2));
+    // Programmer event 24: the guided first play, in which the script locks the rifle on each target in turn.
+    script_.raise_programmer_event(24);
+    helicopter_ = identity();
+    if (const ScenePath* flight = scene_.spline(scene_.spline_index("path_Helicopter02")))
+        helicopter_ = body_pose(flight->pose(0));
+    view_dir_ = unit(flat({helicopter_[8], 0, helicopter_[10]}));
+    view();
 }
 
-bool ParisIntro::aiming() const { return auto_aim(); }
-bool ParisIntro::zooming() const { return aiming(); }
-bool ParisIntro::auto_aim() const {
-    return phase_ == Phase::Wheel || phase_ == Phase::Pursuer || phase_ == Phase::Chain ||
-           (phase_ == Phase::Gunman && phase_seconds_ >= kGunmanScopeSettle);
-}
-bool ParisIntro::fire_prompt() const { return aiming(); }
-bool ParisIntro::at_handoff() const { return active() && phase_ == Phase::Handoff; }
-bool ParisIntro::show_rifle() const {
-    return phase_ == Phase::WheelCut || phase_ == Phase::Flyover || phase_ == Phase::CanalFlight ||
-           phase_ == Phase::GunmanFlyover || phase_ == Phase::ChainRelease ||
-           (phase_ == Phase::Gunman && phase_seconds_ < kGunmanScopeSettle) ||
-           (phase_ == Phase::Construction && phase_seconds_ * kConstructionRate >=
-                camera3_seen_from_street_.end_frame() + camera3_seen_from_crane_.end_frame());
+ParisIntro::Car* ParisIntro::car(int element) {
+    const auto it = std::ranges::find(cars_, element, &Car::element);
+    return it == cars_.end() ? nullptr : &*it;
 }
 
-const char* ParisIntro::objective() const { return "Protect Dominique"; }
+const ParisIntro::Car* ParisIntro::car(int element) const {
+    const auto it = std::ranges::find(cars_, element, &Car::element);
+    return it == cars_.end() ? nullptr : &*it;
+}
 
 const char* ParisIntro::instruction() const {
-    if (phase_ == Phase::Wheel) return "Tutorial: Limited weapon control";
-    if (phase_ == Phase::Chain) return "Shoot the chain";
-    return "";
+    return aiming() && lock_trigger_ >= 0 ? "Shoot the chain" : "";
 }
 
 std::optional<Vec3> ParisIntro::chain_target() const {
-    if (phase_ == Phase::Chain) return chain_position_;
-    return std::nullopt;
+    if (!aiming() || lock_trigger_ < 0 || std::size_t(lock_trigger_) >= script_.triggers().size()) return std::nullopt;
+    return script_.triggers()[std::size_t(lock_trigger_)].pos;
 }
 
-void ParisIntro::show_actor(int slot, const Mat4& pose) {
-    auto it = std::ranges::find(actors_, slot, &Actor::roster_slot);
-    if (it != actors_.end()) {
-        const float step = length(position(pose) - position(it->pose));
-        if (step < 5.0f) it->distance_travelled += step;
-        it->pose = pose;
-        it->visible = true;
-    }
-}
-
-void ParisIntro::set_phase(Phase phase) {
-    phase_ = phase;
-    phase_seconds_ = 0;
-    next_pursuit_burst_ = 0.55f;
-    pursuit_tracer_.reset();
-}
-
-void ParisIntro::sample_opening_street() {
-    // AIEl places all four casts on this straight canal road. Their AICo controllers give
-    // separate chase targets. Advance them in their own lanes until the SEQ1 crash takes over.
-    constexpr Vec3 along{-0.7071068f, 0, 0.7071068f};
-    constexpr Vec3 across{0.7071068f, 0, 0.7071068f};
-    constexpr Vec3 chassis_height{0, 0.76f, 0};
-    const auto car = [&](const OpeningCar& actor, float boost, float lane, float yaw) {
-        const float travel = actor.speed * street_seconds_ + boost;
-        return road_car(actor.start + chassis_height + along * travel + across * lane,
-                        along * std::cos(yaw) + across * std::sin(yaw));
+// The route with tag `id` that passes nearest the car; with no such route near (or tag 0) the nearest of any.
+void ParisIntro::join_route(Car& car, int id) {
+    const auto nearest = [&](bool tagged, float reach) {
+        int found = -1;
+        float best = reach;
+        for (std::size_t i = 0; i < routes_.size(); ++i) {
+            if (tagged && routes_[i].id != id) continue;
+            float off = 0;
+            routes_[i].project(position(car.pose), nullptr, &off);
+            if (off < best) best = off, found = int(i);
+        }
+        return found;
     };
-    const float time = street_seconds_;
-    const float distance_closed = 22.0f * -std::expm1(-0.29f * time);
-    const float damaged = wheel_hit_at_ >= 0 ? std::max(0.0f, time - wheel_hit_at_) : 0.0f;
-    const float drift = 1.0f - std::exp(-damaged * 1.25f);
-    const float yaw = 0.44f * std::sin(std::min(3.4f, damaged * 2.3f)) * std::exp(-damaged * 0.60f);
-    const float following_hit = pursuer_hit_at_ >= 0 ? std::max(0.0f, time - pursuer_hit_at_) : 0.0f;
-    const float following_drift = 1.0f - std::exp(-following_hit * 1.4f);
-    const Mat4 fleeing = car(fleeing_, distance_closed - 6.0f * damaged, 2.65f * drift, yaw);
-    const Mat4 pursuer = car(pursuer_, time * 1.65f - 6.0f - 1.3f * following_hit,
-                            0.75f * std::sin(0.63f * time) - 1.4f * following_drift,
-                            -0.28f * std::sin(std::min(3.2f, following_hit * 3.1f)));
-    const Mat4 dominique = car(dominique_, 0.0f, -0.77f * std::sin(0.72f * time), 0.0f);
-    const Mat4 bombvan = car(bombvan_, 7.0f - time * 1.7f, 1.2f, 0.0f);
-    show_actor(kFleeingCar, fleeing);
-    show_actor(kFollowingCar, pursuer);
-    show_actor(kDominiqueStreet, dominique);
-    show_actor(kOpeningBombVan, bombvan);
-
-    helicopter_ = body_pose(flight_.pose(kOpeningFlightStart + street_seconds_ * kOpeningFlightRate));
-    const Vec3 eye = transform_point(helicopter_, {-1.15f, 0.35f, 0.2f});
-    const Vec3 wheel = transform_point(fleeing, fleeing_front_wheel_);
-    const Vec3 pursuing_target = transform_point(pursuer, {0, 0.65f, 0.28f});
-    const bool rifle = phase_ == Phase::WheelCut || phase_ == Phase::Flyover;
-    Vec3 target = phase_ == Phase::Wheel ? wheel : pursuing_target;
-    if (rifle) {
-        const float look = std::clamp(phase_seconds_ / 1.15f, 0.0f, 1.0f);
-        const float fade = look * look * (3.0f - 2.0f * look);
-        const Vec3 previous = phase_ == Phase::WheelCut ? wheel : pursuing_target;
-        const Vec3 red = transform_point(dominique, {0, 0.48f, 0.26f});
-        target = previous + (red - previous) * fade;
-    }
-    const float fovy = rifle ? 0.78f : phase_ == Phase::Wheel ? 0.16f : 0.42f;
-    camera_ = {.eye = eye, .target = target, .fovy = fovy};
+    int found = id > 0 ? nearest(true, 45.0f) : -1;
+    if (found < 0 && car.route >= 0) return;   // stays on the road it has
+    if (found < 0) found = nearest(false, 30.0f);
+    if (found < 0 || found == car.route) return;
+    car.route = found;
+    car.along = routes_[std::size_t(found)].project(position(car.pose), &car.lane);
 }
 
-void ParisIntro::sample() {
-    for (auto& actor : actors_) actor.visible = false;
+// Sets the car down on its route: on the road under it, pitched with the slope.
+void ParisIntro::place(Car& car) {
+    if (car.route < 0) return;
+    const Route& route = routes_[std::size_t(car.route)];
+    car.along = std::clamp(car.along, 0.0f, route.length());
+    const Vec3 heading = unit(flat(route.point(car.along + 2.5f) - route.point(car.along - 2.5f)),
+                              {car.pose[8], 0, car.pose[10]});
+    const Vec3 right{heading[2], 0, -heading[0]};
+    const Vec3 centre = route.point(car.along);
+    // Route nodes sit a chassis height above the road. The road under each axle gives height and pitch;
+    // where the lane offset would leave the deck (the quay is narrow against the canal) the car closes in.
+    const auto road_under = [&](const Vec3& p, float& height) {
+        GroundHit ground;
+        if (!collision_.ground_below(p + Vec3{0, 1.8f, 0}, ground) || ground.surface == Surface::Water ||
+            std::abs(ground.point[1] + kChassis - p[1]) > 1.6f) return false;
+        height = ground.point[1];
+        return true;
+    };
+    for (const float width : {1.0f, 0.5f, 0.0f}) {
+        const Vec3 p = centre + right * (car.lane * width);
+        float front = 0, back = 0;
+        if (!road_under(p + heading * 1.4f, front) || !road_under(p - heading * 1.4f, back)) continue;
+        car.pose = road_car({p[0], (front + back) * 0.5f + kChassis, p[2]}, unit(heading * 2.8f + Vec3{0, front - back, 0}));
+        return;
+    }
+    car.pose = road_car(centre, heading);
+}
+
+// An AICo command for a car: its navigation (4 a tagged route, 2 and 3 pursuit, 5 a spline, 1 stop), attack
+// mode, speed limit, minimum distance and speed scaler. The teleport byte sets the car down at the command's
+// own place first. `target` is the element the event names, -1 for the player.
+void ParisIntro::command(Car& car, int index, int target) {
+    const AiCommand* order = scene_.ai().command(index);
+    if (!order) return;
+    if (order->teleport) {
+        car.pose = road_car(order->target + Vec3{0, kChassis, 0}, unit(flat(order->forward)));
+        car.route = -1;
+        car.speed = 0;
+    }
+    car.attack = order->attack;
+    car.limit = order->speed_limit;
+    car.min_distance = order->min_distance;
+    car.scaler = order->speed_scaler;
+    car.target = target;
+    switch (order->navigate) {
+    case 5:
+        if (scene_.spline(order->spline)) {
+            car.mode = Car::Mode::Spline;
+            car.spline = order->spline;
+            car.spline_time = 0;
+            car.route = -1;
+        }
+        break;
+    case 4:
+        car.mode = order->speed_limit > 0 ? Car::Mode::Road : Car::Mode::Hold;
+        join_route(car, order->route);
+        break;
+    case 2:
+    case 3:
+        car.mode = Car::Mode::Pursue;
+        join_route(car, 0);
+        break;
+    case 1:
+        car.mode = Car::Mode::Hold;
+        break;
+    default:
+        break;
+    }
+    if (order->teleport) place(car);
+    if (order->start_speed > 0 && car.mode != Car::Mode::Hold) car.speed = order->start_speed;
+}
+
+// The speed a car's attack mode asks for (AIGroundVehicle::DoAttackMode, 0x12e808), for a car on a route.
+//
+// Mode 15 drives the speed recorded on the road, banded to its target: faster than the target (1.1) while the
+// target is ahead or inside the minimum distance, 0.85 out to twice that, 0.75 of the road's speed beyond.
+// Mode 14 paces the target (its speed times the scaler, or 0.8 once ahead of it). Mode 13 pursues: full
+// speed while far, 0.8 of the target's speed once inside the minimum distance behind it. The target is the
+// element the command names, the player (the helicopter) when it names none; a pursuit that names none is
+// taken to be after Dominique.
+//
+// Two things here are the port's. The distance to the helicopter is measured along the road, since the
+// helicopter flies well to one side of it. And the command's speed limit is not applied to a car banded to
+// the helicopter: the limits (19, 20) are below the speeds recorded on the quay (20, and 30 where the script
+// opens the helicopter's throttle), and held to them the cars fall far behind the helicopter and out of the
+// view the script sets.
+float ParisIntro::wanted_speed(const Car& car) const {
+    if (car.dead || car.mode == Car::Mode::Hold || car.route < 0) return 0;
+    const Route& route = routes_[std::size_t(car.route)];
+    if (car.along >= route.length() - 0.5f) return 0;
+    const Vec3 at = position(car.pose), heading = unit(flat({car.pose[8], 0, car.pose[10]}));
+    const float base = route.speed(car.along), reach = car.min_distance;
+    const Car* prey = nullptr;
+    if (car.mode == Car::Mode::Pursue || car.target >= 0) {
+        prey = this->car(car.target >= 0 ? car.target : kDominiqueQuay);
+        if (prey && !prey->active && car.target < 0) prey = this->car(kDominiqueSite);
+        if (prey && !prey->active) prey = nullptr;
+    }
+    const bool player = !prey && car.mode == Car::Mode::Road;
+    float target_speed = car.speed, distance = 0;
+    bool ahead = true;
+    if (prey && prey != &car) {
+        const Vec3 to = flat(position(prey->pose) - at);
+        target_speed = prey->speed;
+        distance = length(to);
+        ahead = dot(heading, to) >= 0;
+    } else if (player) {
+        const float lead = dot(heading, flat(position(helicopter_) - at));   // the helicopter's lead on the car
+        target_speed = helicopter_speed_;
+        distance = std::abs(lead);
+        ahead = lead >= 0;
+    }
+    float want = car.limit;
+    if (car.mode == Car::Mode::Pursue) {
+        if (!prey) return 0;
+        if (distance < reach) want = ahead ? 0.8f * target_speed : std::max(30.0f, target_speed * car.scaler);
+        else want = std::max(30.0f, target_speed * std::min(car.scaler, 0.75f * distance / std::max(reach, 1.0f))) *
+                    (distance > 2.0f * reach ? car.scaler : 1.0f);
+        want = std::min(want, car.limit);
+    } else if (car.attack == 15) {
+        want = distance < reach || ahead ? std::max(base, 1.1f * target_speed)
+             : distance >= 2.0f * reach ? 0.75f * base : std::max(0.85f * base, 0.85f * target_speed);
+        if (!player) want = std::min(want, car.limit);
+    } else if (car.attack == 14) {
+        want = std::max(10.0f, distance < reach || ahead ? target_speed * car.scaler : 0.8f * target_speed);
+        if (!player) want = std::min(want, car.limit);
+    }
+    return want;
+}
+
+void ParisIntro::move(Car& car, float dt) {
+    const Vec3 before = position(car.pose);
+    if (car.mode == Car::Mode::Spline && !car.dead) {
+        if (const ScenePath* path = scene_.spline(car.spline)) {
+            car.spline_time = std::min(path->end_frame(), car.spline_time + ScriptScene::kPathUnitsPerSecond * dt);
+            car.pose = body_pose(path->pose(car.spline_time));
+        }
+        car.speed = length(position(car.pose) - before) / std::max(dt, 0.0001f);
+        car.travelled += length(position(car.pose) - before);
+        return;
+    }
+    float wanted = wanted_speed(car);
+    if (!car.dead && car.mode != Car::Mode::Hold && car.route >= 0) {
+        // Single file: a car closing on the one ahead in its lane takes its pace.
+        for (const Car& other : cars_) {
+            if (&other == &car || !other.active || other.route != car.route) continue;
+            const float gap = other.along - car.along;
+            if (gap > 0.0f && gap < 7.0f) wanted = std::min(wanted, other.speed * 0.9f);
+        }
+    }
+    if (car.blown) {
+        // A blown tyre: the car slews towards the kerb and runs down.
+        car.blown_for += dt;
+        wanted = std::min(wanted, std::max(0.0f, 14.0f - 9.0f * car.blown_for));
+        car.lane += (2.2f - car.lane) * std::min(1.0f, 1.2f * dt);
+    }
+    car.speed += std::clamp(wanted - car.speed, -14.0f * dt, 10.0f * dt);
+    if (car.route >= 0 && car.speed > 0) {
+        // A car that starts beside the road (parked, or set down by a spline) closes in on its lane.
+        car.lane += std::clamp(std::clamp(car.lane, -2.2f, 2.2f) - car.lane, -3.0f * dt, 3.0f * dt);
+        car.along += car.speed * dt;
+        place(car);
+        if (car.blown) {
+            const float slew = 0.44f * std::sin(std::min(3.4f, car.blown_for * 2.3f)) * std::exp(-car.blown_for * 0.6f);
+            const Vec3 forward{car.pose[8], car.pose[9], car.pose[10]}, right{car.pose[0], 0, car.pose[2]};
+            car.pose = road_car(position(car.pose), unit(forward * std::cos(slew) + right * std::sin(slew)));
+        }
+    }
+    car.travelled += length(position(car.pose) - before);
+}
+
+// What the rifle is held on (ECameraLockOn, 0x148e30): a trigger's place, or of an element a wheel (the
+// event's third word, 1 to 4), a crew member (its fourth, from 1) or else the body; plus the event's offset
+// (camera update 0x1b7f54): up, along the player vehicle's nose and to its right.
+std::optional<Vec3> ParisIntro::lock_point() const {
+    Vec3 point;
+    if (lock_trigger_ >= 0 && std::size_t(lock_trigger_) < script_.triggers().size()) {
+        point = script_.triggers()[std::size_t(lock_trigger_)].pos;
+    } else {
+        const Car* target = car(lock_element_);
+        if (!target || !target->active) return std::nullopt;
+        if (lock_wheel_ >= 1 && lock_wheel_ <= 4) {
+            // Which wheel each number is was not read; the front wheel on the helicopter's side is taken.
+            Vec3 wheel = front_wheel_;
+            const Vec3 to_door = transform_point(helicopter_, kDoor) - position(target->pose);
+            if (dot(to_door, Vec3{target->pose[0], target->pose[1], target->pose[2]}) * wheel[0] < 0) wheel[0] = -wheel[0];
+            point = transform_point(target->pose, wheel);
+        } else if (lock_crew_ >= 1 && target->crew) {
+            point = transform_point(target->pose, kGunmanSeat + Vec3{0, kGunmanChest, 0});
+        } else {
+            point = position(target->pose);
+        }
+    }
+    // Of the offset only the height is used. Applied along the helicopter's nose as read, the rest puts the
+    // rifle visibly off the part it is meant for (0.4 behind a wheel's centre); what it corrects for in the
+    // original (which point of a wheel or body the lock reads, a frame of lag) is not known.
+    return point + Vec3{0, lock_offset_[0], 0};
+}
+
+// A rifle shot. With the rifle held on a target and the swing finished it hits the part it is held on: a
+// wheel goes flat ("BLOW" becomes "OUT"), a crew member takes the shot and the car is empty once he is dead
+// ("EMPT"), the body takes it otherwise. Every shot is offered to the script's shot triggers along its line.
+void ParisIntro::fire(std::vector<SoundEvent>& sfx) {
+    --ammo_;
+    ++shots_fired_;
+    shot_seconds_ = 0.8f;
+    sfx.push_back({"SFX_par_SniperFire", camera_.eye, 1.0f});
+    const auto point = lock_point();
+    const bool on_target = point && dot(view_dir_, unit(*point - camera_.eye)) > 0.99997f;   // within 0.45 degrees
+    const Vec3 end = on_target ? *point + (*point - camera_.eye) * 0.1f : camera_.eye + view_dir_ * 400.0f;
+    script_.shoot(camera_.eye, end, ScriptRuntime::kShotPlayer, *this);
+    if (!on_target) return;
+    ++targets_hit_;
+    Car* target = lock_trigger_ >= 0 ? nullptr : car(lock_element_);
+    if (!target || !target->active || target->dead) return;
+    const Vec3 at = position(target->pose);
+    if (lock_wheel_ >= 1 && lock_wheel_ <= 4) {
+        if (!target->blown) sfx.push_back({"SFX_TireBlowOut", at, 1.0f});
+        target->blown = true;
+    } else if (lock_crew_ >= 1 && target->crew) {
+        // Once he is down the rifle is still held where he stood, above the roof, and a shot passes over.
+        if (target->empty) return;
+        target->crew_health -= kRifleDamage;
+        if (target->crew_health <= 0) target->empty = true;
+    } else {
+        target->health -= kRifleDamage;
+        if (target->health <= 0) {
+            target->health = 0;
+            target->dead = true;
+            sfx.push_back({"SFX_ExplosionTrans", at, 1.0f});
+        }
+    }
+}
+
+void ParisIntro::view() {
     gunman_pose_.reset();
-    const auto track_actor = [this](int slot, const ScenePath& path, float frame) {
-        show_actor(slot, body_pose(path.pose(frame)));
-    };
-    const float frame = phase_seconds_ * 30.0f;
-    switch (phase_) {
-        case Phase::Wheel:
-        case Phase::WheelCut:
-        case Phase::Pursuer:
-        case Phase::Flyover:
-            sample_opening_street();
-            break;
-        case Phase::StreetCut: {
-            const float shot = phase_seconds_ / kStreetCut * camera1_.end_frame();
-            track_actor(kFleeingCar, hench1_, shot);
-            track_actor(kFollowingCar, hench1_second_, shot);
-            helicopter_ = body_pose(flight_.pose(kOpeningFlightEnd));
-            camera_ = authored_camera(camera1_, shot);
-            break;
-        }
-        case Phase::OpeningCrash: {
-            // el713 switches to this camera and activates the courier truck
-            // before el717 returns to the helicopter and plays M's prompt.
-            const float travel = std::min(phase_seconds_, 0.95f) * 22.0f - 20.9f;
-            constexpr Vec3 along{-0.7071068f, 0, 0.7071068f};
-            constexpr Vec3 across{0.7071068f, 0, 0.7071068f};
-            const float impact = std::max(0.0f, phase_seconds_ - 0.95f);
-            const Vec3 crash = opening_crash_position_ + along * std::min(3.5f, impact * 5.0f);
-            show_actor(kFleeingCar, road_car(crash + along * travel + across * 1.0f,
-                along * std::cos(impact * 1.2f) + across * std::sin(impact * 1.2f)));
-            show_actor(kFollowingCar, road_car(crash + along * (travel - 5.2f) - across * 1.65f,
-                along * std::cos(impact * 0.9f) - across * std::sin(impact * 0.9f)));
-            const float approach = std::clamp(phase_seconds_ / 0.95f, 0.0f, 1.0f);
-            const Vec3 stopped = opening_crash_position_ + along * 3.5f + across * 0.7f;
-            Vec3 from = courier_start_;
-            from[1] = stopped[1];
-            show_actor(kCrashCourier, road_car(from + (stopped - from) * approach, unit(stopped - from)));
-            helicopter_ = body_pose(flight_.pose(canal_start_frame_));
-            camera_ = opening_crash_camera_;
-            break;
-        }
-        case Phase::CanalFlight: {
-            const float flight_frame = std::min(kCanalLastFrame, canal_start_frame_ + phase_seconds_ * kCanalFlightRate);
-            const float t = (flight_frame - canal_start_frame_) / (kCanalLastFrame - canal_start_frame_);
-            helicopter_ = body_pose(flight_.pose(flight_frame));
-            const Vec3 eye = transform_point(helicopter_, {-1.15f, 0.35f, 0.2f});
-            const float projected = canal_road_.distance_at_x(eye[0]);
-            const float lead = std::lerp(20.0f, 0.0f, t);
-            const float desired = std::min(projected + lead, canal_road_.keys.back().distance);
-            if (phase_seconds_ == 0.0f) canal_road_distance_ = desired;
-            else canal_road_distance_ += std::clamp(desired - canal_road_distance_, 0.0f, kCanalActorSpeed * kTickDt);
-            const float ahead = canal_road_distance_;
-            const Mat4 dominique = canal_road_.car(ahead, -1.1f * (1.0f - t), &collision_);
-            const Mat4 pursuer = canal_road_.car(ahead - std::lerp(5.5f, 9.0f, t), 2.5f, &collision_);
-            const Mat4 van = canal_road_.car(ahead - 18.0f, 0.6f, &collision_);
-            show_actor(kDominiqueStreet, dominique);
-            show_actor(kCanalPursuer, pursuer);
-            show_actor(kOpeningBombVan, van);
-            Vec3 target = position(dominique) * 0.72f + position(pursuer) * 0.28f;
-            const Vec3 look = target - eye;
-            const Vec3 right = unit(cross(look, {0, 1, 0}));
-            // Keep the lead car clear of the rifle in the right foreground.
-            target -= right * std::min(18.0f, length(look) * 0.30f);
-            camera_ = {.eye = eye, .target = target, .fovy = 0.85f};
-            break;
-        }
-        case Phase::TurnCut: {
-            const float shot = phase_seconds_ / kTurnCut * camera2_.end_frame();
-            track_actor(kDominiqueConstruction, cobra2_, shot);
-            track_actor(kGunmanCar, hench2_, shot);
-            helicopter_ = body_pose(flight_.pose(kCanalLastFrame));
-            camera_ = authored_camera(camera2_, shot);
-            break;
-        }
-        case Phase::Gunman: {
-            const float moving = std::min(phase_seconds_, 3.0f);
-            helicopter_ = body_pose(flight_.pose(kCanalLastFrame + moving * 30.0f));
-            const Mat4 car = turn_exit_road_.car(moving * 19.0f, 0.8f);
-            const Mat4 dominique = turn_exit_road_.car(moving * 19.0f + 9.0f, -2.0f);
-            show_actor(kDominiqueConstruction, dominique);
-            show_actor(kGunmanCar, car);
-            gunman_pose_ = car;
-            const Vec3 feet = transform_point(car, {0, 0.52f, -0.1f});
-            std::copy(feet.begin(), feet.end(), gunman_pose_->begin() + 12);
-            const Vec3 eye = transform_point(helicopter_, {-1.15f, 0.35f, 0.2f});
-            float t = std::clamp(phase_seconds_ / kGunmanScopeSettle, 0.0f, 1.0f);
-            t = t * t * (3.0f - 2.0f * t);
-            const float narrow = std::clamp(4.3f / length(feet - eye), 0.064f, 0.19f);
-            const Vec3 chase = (position(dominique) + feet) * 0.5f;
-            const Vec3 focus = feet + Vec3{0, 0.85f, 0};
-            camera_ = {.eye = eye, .target = chase + (focus - chase) * t, .fovy = std::lerp(0.80f, narrow, t)};
-            break;
-        }
-        case Phase::GunmanFlyover: {
-            const float t = std::clamp(phase_seconds_ / kGunmanFlyover, 0.0f, 1.0f);
-            helicopter_ = body_pose(flight_.pose(std::lerp(gunman_exit_frame_, flight_.end_frame(), t)));
-            const float along = std::lerp(gunman_exit_distance_ + 9.0f, turn_exit_road_.keys.back().distance, t);
-            const Mat4 dominique = turn_exit_road_.car(along, -2.0f * (1.0f - t));
-            show_actor(kDominiqueConstruction, dominique);
-            show_actor(kGunmanCar, turn_exit_road_.car(gunman_exit_distance_ + phase_seconds_ * 8.0f, 0.8f));
-            const Vec3 eye = transform_point(helicopter_, {-1.15f, 0.35f, 0.2f});
-            const Vec3 forward = unit(Vec3{helicopter_[8], 0, helicopter_[10]});
-            const Vec3 right = unit(cross(Vec3{0, 1, 0}, forward));
-            const Vec3 forward_look = eye + forward * 35.0f - right * 7.0f + Vec3{0, -4, 0};
-            const Vec3 target = position(dominique) * (1.0f - t) + forward_look * t;
-            camera_ = {.eye = eye, .target = target, .fovy = 0.82f};
-            break;
-        }
-        case Phase::Construction: {
-            const float shot = phase_seconds_ * kConstructionRate;
-            const float crane_start = camera3_seen_from_street_.end_frame();
-            track_actor(kDominiqueConstruction, cobra3_, shot);
-            track_actor(kFirstConstructionPursuer, hench3_, shot);
-            track_actor(kSecondConstructionPursuer, hench3_second_, shot);
-            helicopter_ = body_pose(flight_out_.pose(std::min(shot, cobra3_.end_frame()) * 1.57f));
-            if (shot < camera3_.end_frame()) camera_ = authored_camera(camera3_, shot);
-            else if (shot < crane_start) camera_ = authored_camera(camera3_seen_from_street_, shot);
-            else if (shot < crane_start + camera3_seen_from_crane_.end_frame())
-                camera_ = authored_camera(camera3_seen_from_crane_, shot - crane_start);
-            else camera_ = {.eye = transform_point(helicopter_, {-1.15f, 0.35f, 0.2f}),
-                            .target = chain_position_, .fovy = 0.73f};
-            break;
-        }
-        case Phase::Chain:
-        case Phase::ChainRelease: {
-            track_actor(kDominiqueConstruction, cobra3_, cobra3_.end_frame());
-            track_actor(kSecondConstructionPursuer, hench3_second_, hench3_second_.end_frame());
-            const Vec3 from = position(hench3_.pose(hench3_.end_frame()));
-            const Vec3 to = position(hench4_.pose(0));
-            const float t = std::min(1.0f, chain_approach_seconds_ / kChainApproach);
-            Mat4 pursuer = body_pose(hench4_.pose(0));
-            pursuer[12] = std::lerp(from[0], to[0], t);
-            pursuer[13] = std::lerp(from[1], to[1], t * t * (3.0f - 2.0f * t));
-            pursuer[14] = std::lerp(from[2], to[2], t);
-            show_actor(kFirstConstructionPursuer, pursuer);
-            helicopter_ = body_pose(flight_out_.pose(431.0f + std::min(chain_approach_seconds_ * 30.0f, 60.0f)));
-            const Vec3 eye = transform_point(helicopter_, {-1.15f, 0.35f, 0.2f});
-            camera_ = {.eye = eye, .target = chain_position_, .fovy = aiming() ? 0.15f : 0.73f};
-            break;
-        }
-        case Phase::ChainPass:
-        case Phase::ChainFail: {
-            const bool success = phase_ == Phase::ChainPass;
-            const float scene_end = success ? 3.25f : 2.0f;
-            const float shot = phase_seconds_ * kChainSceneRate;
-            helicopter_ = body_pose(flight_out_.pose(491.0f + std::min(frame, 45.0f)));
-            if (phase_seconds_ < scene_end) {
-                if (success) track_actor(kDominiqueConstruction, cobra3_, cobra3_.end_frame());
-                track_actor(kFirstConstructionPursuer, hench4_, success ? shot : 0);
-                camera_ = success ? authored_camera(camera4_, shot) : chain_fail_camera_;
-            } else {
-                const float elapsed = phase_seconds_ - scene_end;
-                const Vec3 end = position(cobra3_.pose(cobra3_.end_frame()));
-                const Vec3 car{end[0] - 2.0f * elapsed,
-                               std::max(handoff_position_[1] + 0.76f, end[1] - 6.2f * elapsed * elapsed),
-                               end[2] - 43.0f * elapsed};
-                show_actor(kDominiqueConstruction, road_car(car, unit(Vec3{-2, 0, -43})));
-                camera_ = street_rejoin_camera_;
-            }
-            break;
-        }
-        case Phase::Handoff: {
-            const Mat4 end = flight_out_.pose(flight_out_.end_frame());
-            helicopter_ = body_pose(end);
-            const Vec3 car = handoff_position_ + Vec3{0, 0.8f, 0};
-            player_pose_ = road_car(car, {0, 0, -1});
-            camera_ = {.eye = car + Vec3{0.15f, 0.85f, -3.5f - phase_seconds_ * 0.70f},
-                       .target = car + Vec3{0, 0.65f, -0.6f}, .fovy = 0.70f};
-            break;
-        }
+    for (const Car& c : cars_) {
+        // One gunman is drawn: the locked car's, else the nearest car's with its gunman alive.
+        if (!c.active || c.dead || !c.crew || c.empty) continue;
+        if (c.element != lock_element_ && gunman_pose_) continue;
+        Mat4 seat = c.pose;
+        const Vec3 feet = transform_point(c.pose, kGunmanSeat);
+        std::copy(feet.begin(), feet.end(), seat.begin() + 12);
+        gunman_pose_ = seat;
+        if (c.element == lock_element_) break;
     }
+    // A fixed or car camera asked for after a camera spline replaces it.
+    const bool cut = fixed_camera_ >= 0 || car_camera_ >= 0;
+    if (const auto shot = scene_.camera(clock_); shot && !cut) {
+        camera_ = path_camera(*shot);
+        sniper_view_ = false;
+        return;
+    }
+    if (fixed_camera_ >= 0 && std::size_t(fixed_camera_) < cameras_.size()) {
+        camera_ = cameras_[std::size_t(fixed_camera_)];
+        sniper_view_ = false;
+        return;
+    }
+    if (const Car* subject = car(car_camera_); subject && subject->active) {
+        // EPlayCarCameraAnim: a camera riding with a car. Its own animation is not read; this is a plain
+        // view from behind and above.
+        const Vec3 at = position(subject->pose), forward{subject->pose[8], 0, subject->pose[10]};
+        camera_ = {.eye = at - forward * 7.5f + Vec3{0, 2.6f, 0}, .target = at + forward * 4.0f + Vec3{0, 0.8f, 0}, .fovy = 0.79f};
+        sniper_view_ = false;
+        return;
+    }
+    const Vec3 eye = transform_point(helicopter_, kDoor);
+    // The view the script sets when nothing is locked (ESetAutoDriveCamOn, camera update 0x1b825c): a
+    // heading off the helicopter's nose and a pitch, in degrees.
+    const Vec3 nose = unit(flat({helicopter_[8], 0, helicopter_[10]}));
+    const float yaw = view_yaw_ * 0.01745329f, pitch = view_pitch_ * 0.01745329f;
+    const Vec3 side{nose[2], 0, -nose[0]};
+    Vec3 wanted = (nose * std::cos(yaw) + side * std::sin(yaw)) * std::cos(pitch) + Vec3{0, std::sin(pitch), 0};
+    const auto point = lock_point();
+    if (point) wanted = unit(*point - eye);
+    if (!sniper_view_) {
+        view_dir_ = wanted;                    // back from a cut
+        lock_left_ = 0;
+        zoom_ = zoom_target_;
+    } else if (point && lock_left_ > 0 && lock_frames_ > 0) {
+        // The swing onto a target (0x1b8000): each frame the view moves a growing share of what is left.
+        const float share = float(lock_frames_ - lock_left_) / float(lock_frames_);
+        view_dir_ = unit(view_dir_ + (wanted - view_dir_) * share, wanted);
+        --lock_left_;
+    } else if (point) {
+        view_dir_ = wanted;
+    } else {
+        // Letting go: the original cuts back to the set view; the port eases it.
+        view_dir_ = unit(view_dir_ + (wanted - view_dir_) * std::min(1.0f, 6.0f * kTickDt), wanted);
+    }
+    zoom_ += std::clamp(zoom_target_ - zoom_, -zoom_rate_, zoom_rate_);
+    camera_ = {.eye = eye, .target = eye + view_dir_ * 40.0f, .fovy = kWideFov + (kScopeFov - kWideFov) * zoom_};
+    sniper_view_ = true;
 }
 
 ParisIntro::Result ParisIntro::tick(const PadState& pad, std::vector<SoundEvent>& sfx) {
     if (!active()) return result_;
+    sfx_ = &sfx;
     input_.push(pad);
-    const auto previous = seconds_;
+    if (seconds_ == 0.0f) {
+        sfx.push_back({"SFX_par_SniperInit", camera_.eye, 0.8f});
+        script_.start(*this);
+        // The player's car starts on trigger 685; here the player is already in the helicopter.
+        script_.fire_trigger(kStartTrigger, *this);
+        for (Car& car : cars_) {
+            const AiElement* element = scene_.ai().element(car.element);
+            car.active = !(element->flags & 0x02);
+            if (!car.active) continue;
+            command(car, element->default_command, -1);
+        }
+    }
     seconds_ += kTickDt;
-    phase_seconds_ += kTickDt;
+    // Game time, which ESetSimRate slows: paths, cars, cameras and the script's timers all run on it.
+    const float dt = sim_rate_ * kTickDt;
+    clock_ += dt;
+    const float shot_before = shot_seconds_;
     shot_seconds_ = std::max(0.0f, shot_seconds_ - kTickDt);
-    pursuit_tracer_time_ -= kTickDt;
-    if (pursuit_tracer_time_ <= 0.0f) pursuit_tracer_.reset();
-    const auto emit = [&](std::string_view name, float volume = 1.0f, bool speech = false) {
-        sfx.push_back({std::string(name), camera_.eye, volume, speech});
-    };
-    if (previous == 0.0f) {
-        emit(kParisSniperMusic);
-        emit("SFX_par_SniperInit", 0.8f);
+    if (shot_before > 0.48f && shot_seconds_ <= 0.48f) sfx.push_back({"SFX_par_sniperBolt", camera_.eye, 0.9f});
+    if (ammo_ == 0 && (reload_ += kTickDt) > 1.6f) {
+        ammo_ = kMagazine;
+        reload_ = 0;
     }
-    if (previous < 2.9f && seconds_ >= 2.9f) emit("par_r_q_41z.asf", 1.0f, true);
-    if (previous < 39.36f && seconds_ >= 39.36f) emit(kParisSniperLoop);
-    if (phase_ == Phase::GunmanFlyover && phase_seconds_ >= 2.0f && phase_seconds_ - kTickDt < 2.0f)
-        emit("par_r_bond_5.asf", 1.0f, true);
-    if (phase_ == Phase::Chain || phase_ == Phase::ChainRelease) chain_approach_seconds_ += kTickDt;
-    if (chain_released_) crane_ramp_frame_ = std::min(25.0f, crane_ramp_frame_ + 15.0f * kTickDt);
-    const float crash = kChainCrashFrame / kChainSceneRate;
-    if (phase_ == Phase::ChainPass && phase_seconds_ >= crash && phase_seconds_ - kTickDt < crash) {
-        const Vec3 fall = position(hench4_.pose(kChainCrashFrame));
-        sfx.push_back({std::string(kParisPursuerExplosion), fall + Vec3{0, 1.0f, 0}, 1.0f});
-    }
+    if (sniper_view_ && ammo_ > 0 && shot_seconds_ == 0 && input_.pressed(kPadR1)) fire(sfx);
+    prompt_seconds_ = std::max(0.0f, prompt_seconds_ - kTickDt);
 
-    if (phase_ == Phase::Wheel || phase_ == Phase::WheelCut || phase_ == Phase::Pursuer || phase_ == Phase::Flyover) {
-        const float limit = phase_ == Phase::Wheel ? 4.2f : phase_ == Phase::Flyover ? kOpeningRoadEnd : kOpeningRoadEnd - 1.65f;
-        const float approach = phase_ == Phase::Flyover ? 1.0f : std::clamp((limit - street_seconds_) * 2.0f, 0.0f, 1.0f);
-        street_seconds_ = std::min(limit, street_seconds_ + approach * kTickDt);
+    std::vector<Vec3> impacts;
+    scene_.tick(dt, clock_, position(helicopter_), nullptr, *this, sfx, impacts);
+    const Vec3 flown_from = position(helicopter_);
+    if (const auto pose = scene_.player_pose()) helicopter_ = body_pose(*pose);
+    helicopter_speed_ = length(flat(position(helicopter_) - flown_from)) / dt;
+    for (Car& car : cars_) {
+        if (!car.active) continue;
+        const Vec3 before = position(car.pose);
+        move(car, dt);
+        if (!car.active || car.dead) continue;
+        ScriptToucher body;
+        body.pos = position(car.pose);
+        body.velocity = (body.pos - before) * (1.0f / dt);
+        body.forward = {car.pose[8], 0, car.pose[10]};
+        body.right = {car.pose[0], 0, car.pose[2]};
+        body.radius = 3.0f;
+        body.half = {1.4f, 1.2f, 3.2f};
+        script_.touch(body, ScriptRuntime::kToucherAi, *this);
     }
-    if (aiming() && ammo_ > 0 && shot_seconds_ == 0 && input_.pressed(kPadR1)) {
-        --ammo_;
-        shot_seconds_ = 0.8f;
-        emit("SFX_par_SniperFire");
-        if (phase_ == Phase::Wheel) {
-            wheel_hit_at_ = street_seconds_;
-            sfx.push_back({"SFX_TireBlowOut", camera_.target, 1.0f});
-            set_phase(Phase::WheelCut);
-            emit("par_r_bond_4.asf", 1.0f, true);
-        } else if (phase_ == Phase::Pursuer) {
-            pursuer_hit_at_ = street_seconds_;
-            sfx.push_back({"SFX_TireBlowOut", camera_.target, 0.85f});
-            set_phase(Phase::Flyover);
-        } else if (phase_ == Phase::Gunman) {
-            const float moving = std::min(phase_seconds_, 3.0f);
-            gunman_exit_frame_ = kCanalLastFrame + moving * 30.0f;
-            gunman_exit_distance_ = moving * 19.0f;
-            set_phase(Phase::GunmanFlyover);
-        } else if (phase_ == Phase::Chain) {
-            chain_released_ = true;
-            sfx.push_back({"SFX_par_chainching", chain_position_, 1.0f});
-            set_phase(Phase::ChainRelease);
-        }
-    } else if (shot_seconds_ <= 0.48f && shot_seconds_ > 0.48f - kTickDt) {
-        emit("SFX_par_sniperBolt", 0.9f);
+    {
+        // The helicopter is the player's vehicle: the triggers strung along its path are for it.
+        ScriptToucher body;
+        body.pos = position(helicopter_);
+        body.velocity = (body.pos - flown_from) * (1.0f / dt);
+        body.forward = unit({helicopter_[8], 0, helicopter_[10]});
+        body.right = {body.forward[2], 0, -body.forward[0]};
+        body.radius = 2.0f;
+        body.half = {1.5f, 1.5f, 3.0f};
+        script_.touch(body, ScriptRuntime::kToucherPlayer, *this);
     }
+    script_.tick(dt, *this);
 
-    if (phase_ == Phase::Wheel && phase_seconds_ >= kWheelWindow) {
-        const auto key = std::ranges::min_element(flight_.positions, {}, [this](const auto& key) {
-            Vec3 delta = key.value - opening_crash_position_;
-            delta[1] = 0.0f;
-            return dot(delta, delta);
-        });
-        canal_start_frame_ = key->frame;
-        set_phase(Phase::OpeningCrash);
-    }
-    if (phase_ == Phase::OpeningCrash && phase_seconds_ >= 0.95f && phase_seconds_ - kTickDt < 0.95f) {
-        sfx.push_back({"SFX_ExplosionTrans", opening_crash_position_, 1.0f});
-        sfx.push_back({"SFX_ExplosionTrans", opening_crash_position_ + Vec3{3.3f, 0, -3.3f}, 0.8f});
-    }
-    if (phase_ == Phase::OpeningCrash && phase_seconds_ >= kOpeningCrash) {
-        set_phase(Phase::CanalFlight);
-        emit("par_r_m_8.asf", 1.0f, true);
-    }
-    if (phase_ == Phase::WheelCut && phase_seconds_ >= kWheelReaction) set_phase(Phase::Pursuer);
-    if (phase_ == Phase::Flyover && phase_seconds_ >= 1.65f && street_seconds_ >= kOpeningRoadEnd) {
-        set_phase(Phase::StreetCut);
-        emit(kParisCornerMix, 1.0f, true);
-    }
-    if (phase_ == Phase::StreetCut && phase_seconds_ >= kStreetCut) {
-        set_phase(Phase::CanalFlight);
-    }
-    if (phase_ == Phase::CanalFlight && canal_start_frame_ + phase_seconds_ * kCanalFlightRate >= kCanalLastFrame)
-        set_phase(Phase::TurnCut);
-    if (phase_ == Phase::TurnCut && phase_seconds_ >= kTurnCut) set_phase(Phase::Gunman);
-    if (phase_ == Phase::GunmanFlyover && phase_seconds_ >= kGunmanFlyover) {
-        set_phase(Phase::Construction);
-        emit(kParisConstructionMix, 1.0f, true);
-    }
-    if (phase_ == Phase::Construction && phase_seconds_ >= cobra3_.end_frame() / kConstructionRate + 0.65f)
-        set_phase(Phase::Chain);
-    if (phase_ == Phase::ChainRelease && phase_seconds_ >= 1.15f && chain_approach_seconds_ >= kChainApproach) {
-        set_phase(Phase::ChainPass);
-        emit(kParisChainPassMix, 1.0f, true);
-    }
-    if (phase_ == Phase::Chain && phase_seconds_ >= kChainWindow) {
-        set_phase(Phase::ChainFail);
-        emit(kParisChainFailMix, 1.0f, true);
-    }
-    if ((phase_ == Phase::ChainPass && phase_seconds_ >= 5.9f) ||
-        (phase_ == Phase::ChainFail && phase_seconds_ >= 3.85f)) {
-        set_phase(Phase::Handoff);
-    }
-    if (phase_ == Phase::Handoff && phase_seconds_ >= 2.3f) result_ = Result::Complete;
-    sample();
-    if ((phase_ == Phase::CanalFlight || phase_ == Phase::Gunman) && phase_seconds_ >= next_pursuit_burst_) {
-        const int firing_slot = phase_ == Phase::CanalFlight ? kCanalPursuer : kGunmanCar;
-        const int target_slot = phase_ == Phase::CanalFlight ? kDominiqueStreet : kDominiqueConstruction;
-        const auto firing = std::ranges::find(actors_, firing_slot, &Actor::roster_slot);
-        const auto target = std::ranges::find(actors_, target_slot, &Actor::roster_slot);
-        if (firing != actors_.end() && target != actors_.end() && firing->visible && target->visible) {
-            const Vec3 from = transform_point(firing->pose, {0, 0.95f, 0.7f});
-            const Vec3 to = transform_point(target->pose, {0.9f, 0.50f, -0.9f});
-            pursuit_tracer_ = PursuitTracer{from, to};
-            pursuit_tracer_time_ = 0.11f;
+    if (chain_released_) crane_ramp_frame_ = std::min(25.0f, crane_ramp_frame_ + 15.0f * dt);
+    // Pursuers with their guns on fire a burst at the car they are after now and then.
+    tracer_time_ -= kTickDt;
+    if (tracer_time_ <= 0.0f) pursuit_tracer_.reset();
+    if (clock_ >= next_burst_) {
+        next_burst_ = clock_ + 1.45f;
+        for (const Car& gun : cars_) {
+            if (!gun.active || gun.dead || gun.empty || !gun.fire || !gun.crew) continue;
+            const Car* prey = car(gun.target >= 0 && gun.target != gun.element ? gun.target : kDominiqueQuay);
+            if (prey && !prey->active) prey = car(kDominiqueSite);
+            if (!prey || !prey->active || length(position(prey->pose) - position(gun.pose)) > 60.0f) continue;
+            const Vec3 from = transform_point(gun.pose, {0, 0.95f, 0.7f});
+            pursuit_tracer_ = PursuitTracer{from, transform_point(prey->pose, {0.9f, 0.50f, -0.9f})};
+            tracer_time_ = 0.11f;
             sfx.push_back({"SFX_par_hmachgun1", from, 0.84f});
+            break;
         }
-        next_pursuit_burst_ += 1.45f;
     }
+    view();
+    for (Actor& actor : actors_) {
+        const Car* c = car(actor.roster_slot);
+        actor.visible = c && c->active;
+        if (c) actor.pose = c->pose, actor.distance_travelled = c->travelled;
+    }
+    sfx_ = nullptr;
     return result_;
+}
+
+void ParisIntro::event(const ScriptEvent& event, bool) {
+    using Kind = ScriptArg::Kind;
+    const std::string_view name = event_name(event.id);
+    const auto arg = [&](std::size_t i, Kind kind) -> const ScriptArg* {
+        return i < event.args.size() && event.args[i].kind == kind ? &event.args[i] : nullptr;
+    };
+    const auto car_of = [&](std::size_t i) -> Car* {
+        const ScriptArg* who = arg(i, Kind::AiElement);
+        return who ? car(who->index) : nullptr;
+    };
+    const auto place = [&](std::size_t i) -> std::optional<Vec3> {
+        const ScriptArg* where = arg(i, Kind::Trigger);
+        if (!where || std::size_t(where->index) >= script_.triggers().size()) return std::nullopt;
+        return script_.triggers()[std::size_t(where->index)].pos;
+    };
+    // The scene keeps the helicopter's path, the camera splines and the streams.
+    std::vector<SoundEvent> streams;
+    const bool taken = scene_.event(event, clock_, &streams);
+    if (sfx_)
+        for (SoundEvent& stream : streams) {
+            stream.pos = camera_.eye;
+            sfx_->push_back(std::move(stream));
+        }
+    if (taken) return;
+
+    if (name == "EActivateAIElement") {
+        Car* c = car_of(0);
+        if (!c || c->active) return;
+        const AiElement* element = scene_.ai().element(c->element);
+        c->active = true;
+        c->dead = c->blown = c->empty = false;
+        c->speed = c->blown_for = 0;
+        c->route = -1;
+        c->health = element->health > 0 ? element->health : 100.0f;
+        c->crew_health = c->crew ? element->crew.front().health : 0.0f;
+        c->pose = road_car(element->position + Vec3{0, kChassis, 0}, unit(flat(element->forward)));
+        command(*c, element->default_command, -1);
+    } else if (name == "EDeactivateAIElement") {
+        if (Car* c = car_of(0)) c->active = false;
+    } else if (name == "EKillAIElement") {
+        Car* c = car_of(0);
+        if (!c || !c->active || c->dead) return;
+        c->dead = true;
+        c->health = 0;
+        if (sfx_) sfx_->push_back({"SFX_ExplosionTrans", position(c->pose), 1.0f});
+    } else if (name == "EAICommand") {
+        const ScriptArg* order = arg(0, Kind::AiController);
+        Car* c = car_of(2);
+        const ScriptArg* target = arg(1, Kind::AiElement);
+        if (order && c) command(*c, order->index, target ? target->index : -1);
+    } else if (name == "EAIElementFireOn" || name == "EAIElementFireOff") {
+        if (Car* c = car_of(0)) c->fire = name == "EAIElementFireOn";
+    } else if (name == "ESetSimRate") {
+        if (!event.args.empty()) sim_rate_ = std::clamp(event.args[0].as_float(), 0.05f, 4.0f);
+    } else if (name == "EPlayCameraAnim") {
+        fixed_camera_ = event.args.empty() ? -1 : record_index(event.args[0].text, 64);
+        car_camera_ = -1;
+    } else if (name == "EPlayCarCameraAnim") {
+        const ScriptArg* who = arg(0, Kind::AiElement);
+        car_camera_ = who ? who->index : -1;
+        fixed_camera_ = -1;
+    } else if (name == "EPlayCameraSpline") {
+        fixed_camera_ = car_camera_ = -1;
+    } else if (name == "EEndCameraAnim") {
+        fixed_camera_ = car_camera_ = -1;
+    } else if (name == "ECameraLockOn") {
+        // (element, trigger, wheel, crew member, up, along, right, frames, flag); all zero lets go, and the
+        // scope comes down with it.
+        const ScriptArg* who = arg(0, Kind::AiElement);
+        const ScriptArg* where = arg(1, Kind::Trigger);
+        const auto number = [&](std::size_t i) { return i < event.args.size() ? event.args[i].as_int() : 0; };
+        const auto real = [&](std::size_t i) { return i < event.args.size() ? event.args[i].as_float() : 0.0f; };
+        lock_element_ = who ? who->index : -1;
+        lock_trigger_ = where ? where->index : -1;
+        lock_wheel_ = number(2);
+        lock_crew_ = number(3);
+        lock_offset_ = {real(4), real(5), real(6)};
+        lock_frames_ = lock_left_ = locked() ? number(7) : 0;
+        if (!locked()) zoom_target_ = 0, zoom_rate_ = 0.1f, prompt_seconds_ = 0;
+    } else if (name == "ECameraZoom") {
+        // (percent, sixtieths of a second to get there) (0x1493c4).
+        if (event.args.size() > 1) {
+            zoom_target_ = std::clamp(float(event.args[0].as_int()) * 0.01f, 0.0f, 1.0f);
+            zoom_rate_ = 1.0f / float(std::max(1, event.args[1].as_int()));
+        }
+    } else if (name == "EButtonMsgOn") {
+        prompt_seconds_ = event.args.size() > 1 ? event.args[1].as_float() : 5.0f;
+    } else if (name == "EButtonMsgOff") {
+        prompt_seconds_ = 0;
+    } else if (name == "ESetAutoDriveCamOn" || name == "ESetAutoDriveCamOnMovie") {
+        if (event.args.size() > 1) view_yaw_ = event.args[0].as_float(), view_pitch_ = event.args[1].as_float();
+    } else if (name == "EPlayerLose") {
+        failed_ = true;
+    } else if (name == "ECustomTransition") {
+        // The ride's last list: the transition into the car chase.
+        result_ = Result::Complete;
+    } else if (name == "EPlaySoundPos") {
+        const ScriptArg* sound = arg(2, Kind::Text);
+        const auto at = place(0);
+        if (sfx_ && sound && at && !(event.args.size() > 3 && event.args[3].as_int() != 0))
+            sfx_->push_back({sound->text, *at, 0.9f});
+    } else if (name == "ESpawnExplosionStatic") {
+        if (const auto at = place(0); at && sfx_) sfx_->push_back({"SFX_ExplosionTrans", *at, 1.0f});
+    } else if (name == "EPlaySystemAnim") {
+        // The crane's load coming down once the chain is cut (instance 132224, in the chain's own list).
+        for (const ScriptArg& word : event.args)
+            if (word.text.ends_with("::132224")) chain_released_ = true;
+    } else if (name == "EFireRandomTrigger") {
+        for (const ScriptArg& word : event.args)
+            if (word.kind == Kind::Trigger) {
+                script_.fire_trigger(std::size_t(word.index), *this);
+                break;
+            }
+    }
+}
+
+float ParisIntro::target_health(int kind, int ai_element) {
+    if (kind != 4) return 100.0f;
+    const Car* c = car(ai_element);
+    return !c ? 100.0f : c->dead ? 0.0f : c->health;
+}
+
+bool ParisIntro::target_property(int kind, int ai_element, std::uint32_t property, std::int32_t) {
+    const Car* c = kind == 4 ? car(ai_element) : nullptr;
+    if (!c || !c->active) return false;
+    return property == kBlow ? c->blown : property == kEmpt ? c->empty : false;
 }
 
 }  // namespace nf::driving
