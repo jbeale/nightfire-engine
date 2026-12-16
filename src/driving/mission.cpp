@@ -1908,12 +1908,19 @@ void Mission::tick_player(const PadState& pad) {
         }
     }
     if (fire_pad_.pressed(kPadL1) && paris_two_wheels_ready_ && !paris_two_wheels_) {
-        paris_two_wheels_ = true;
+        // SWeaponManager::FireWeapon case 18 (0x20E408): the sound, then the car's EnableTwoWheelStunt.
+        sfx_.push_back({"SFX_twowheelfire", pp, 0.9f});
+        session_.set_player_two_wheels(true);
     } else if (fire_pad_.pressed(kPadL1)) {
         // Q assigns the EMP to the gadget control once Bond reaches the quay.
         for (GadgetKind g : {GadgetKind::Smoke, GadgetKind::Oil, GadgetKind::Emp, GadgetKind::Shield,
                              GadgetKind::Mine, GadgetKind::Boost}) {
             if (player_weapons_.gadget_count(g) <= 0 || (paris_emp_available_ && g != GadgetKind::Emp)) continue;
+            // With the Paris script the gadget control fires the special weapon the script last set
+            // (ESetSpecialWeapon: 11 the smoke, 3 the boost, 14 the EMP), and nothing once it sets none.
+            if (script_ && paris_chase_ &&
+                g != (paris_special_weapon_ == 11 ? GadgetKind::Smoke : paris_special_weapon_ == 3 ? GadgetKind::Boost
+                      : paris_special_weapon_ == 14 ? GadgetKind::Emp : GadgetKind::Mine)) continue;
             const bool q_smoke = (vanquish_weapons || paris_chase_) && g == GadgetKind::Smoke;
             if (q_smoke && hud_.smoke_time > 0.0f) break;
             const Vec3 at = (g == GadgetKind::Mine || q_smoke) ? pp - fwd * 4.0f : muzzle;
@@ -1970,7 +1977,9 @@ void Mission::tick_player(const PadState& pad) {
             }
         }
     // Boost gadget self-effect.
-    if (player_weapons_.boost_now()) session_.trigger_player_boost();
+    // SWeaponManager::Update (0x20CF88) and FireWeapon's boost case (0x20E344): the blur counter.
+    if (hud_.boost_blur > 0) hud_.boost_blur = int(float(hud_.boost_blur) * 0.99f);
+    if (player_weapons_.boost_now() && session_.trigger_player_boost()) hud_.boost_blur = 120;
 }
 
 void Mission::tick_ai(float now) {

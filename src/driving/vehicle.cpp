@@ -120,6 +120,9 @@ void Vehicle::reset(const Vec3& position, float yaw) {
     rpm_ = 0;
     skid_wheelspin_ = 0;
     boost_timer_ = 0;
+    two_wheel_ = false;
+    two_wheel_inertia_ = 1.0f;
+    two_wheel_restore_ = true;
     since_object_hit_ = 0;
     slip_out_ = {};
     wall_scrape_.reset();
@@ -129,6 +132,48 @@ void Vehicle::reset(const Vec3& position, float yaw) {
         wheel_poses_[i] = {};
         wheel_poses_[i].position = wheel_[i].position;
     }
+}
+
+// PBondCar::DisableTwoWheelStunt (sub_18BB00). The original zeroes the third component of the world angular
+// momentum and hands that vector to the setter that takes a local one; kept as it is.
+void Vehicle::disable_two_wheel_stunt() {
+    if (!two_wheel_) return;
+    const Vec3 world = body_.angular_momentum();
+    body_.set_angular_momentum(body_.axes().to_world({world[0], world[1], 0.0f}));
+    two_wheel_ = false;
+    two_wheel_restore_ = true;
+    two_wheel_inertia_ = 1.0f;
+}
+
+// PBondCar::TwoWheelStunt (sub_18B830). `d` is the cosine of the angle between the car's right axis and a
+// line TWO_WHEEL_ANGLE above the horizontal on that side: each tick the roll momentum is pushed against it
+// (by -d * TWO_WHEEL_SCALE, with no time step or mass in it), roll momentum that turns the same way as d is
+// cut to TWO_WHEEL_OPPOSITE_SCALE, and inside |d| < 0.1 the roll is stopped dead. The roll inverse inertia
+// follows |d|, so the car answers less to roll the nearer it is to the held angle.
+void Vehicle::two_wheel_stunt() {
+    if (grounded_ == 0 || drive_state_ == 2 || drive_state_ == 4 || speed_h_ < 20.0f) {
+        disable_two_wheel_stunt();
+        return;
+    }
+    const Axes ax = body_.axes();
+    const Vec3 up{0, 1, 0};
+    const Vec3 n = vnormalized(cross(ax.right, up));
+    const Vec3 flat = cross(up, n);
+    const float angle = turns_to_rad(g_.two_wheel_angle);
+    const Vec3 held = flat * std::cos(angle) + up * std::sin(angle);
+    const float d = dot(held, ax.right);
+    two_wheel_inertia_ = std::min(std::abs(d) * g_.two_wheel_tensor_scale, 1.0f);
+    Vec3 local = ax.to_local(body_.angular_momentum());
+    if ((d > 0 && local[2] > 0) || (d < 0 && local[2] < 0)) {
+        local[2] *= g_.two_wheel_opposite_scale;
+        body_.set_angular_momentum(ax.to_world(local));
+    }
+    if (std::abs(d) < 0.1f) {
+        local[2] = 0;
+        body_.set_angular_momentum(ax.to_world(local));
+        return;
+    }
+    body_.add_angular_momentum(ax.to_world({0, 0, std::clamp(-d * g_.two_wheel_scale, -g_.two_wheel_limit, g_.two_wheel_limit)}));
 }
 
 bool Vehicle::enable_rocket_boost() {
@@ -166,7 +211,17 @@ void Vehicle::step(const DriveInput& input, const CollisionWorld& world) {
     const Vec3 previous_velocity = body_.velocity();
     update_controls(input);
     // sub_1F7C60: gravity joins the force accumulator (the original adds it at the end of the previous step).
-    body_.add_accel({0, g_.gravity, 0});
+    float gravity = g_.gravity;
+    if (jump_gravity_on_) {
+        if (grounded_ == 0) {
+            was_airborne_ = true;
+            gravity = jump_gravity_;
+        } else if (was_airborne_) {
+            was_airborne_ = false;
+            jump_gravity_ = jump_gravity_landing_;
+        }
+    }
+    body_.add_accel({0, gravity, 0});
     car_forces(world);
     collide_world(world);
     const Vec3 integration_start = body_.position();
@@ -287,6 +342,11 @@ void Vehicle::query_wheel(int i, const CollisionWorld& world) {
 
 // PBondCar::ProcessPhysics (sub_18CEF8) for a player-controlled car.
 void Vehicle::car_forces(const CollisionWorld& world) {
+    // 0x18CFE4: the roll inertia follows the two-wheel stunt, and is put back once after it ends.
+    if (two_wheel_inertia_ != 1.0f || two_wheel_restore_) {
+        body_.set_roll_inertia_scale(two_wheel_inertia_);
+        two_wheel_restore_ = false;
+    }
     const VehicleParams& P = params_;
     const Axes ax = body_.axes();
     const Vec3 vel = body_.velocity();
@@ -497,6 +557,8 @@ void Vehicle::car_forces(const CollisionWorld& world) {
         else if (*ph < 0.0f) *ph -= static_cast<float>(static_cast<int>(*ph - 1.0f));
     }
 
+    if (two_wheel_) two_wheel_stunt();   // 0x18E038
+
     // Airborne: level the car out (sub_18BB90).
     if (!collided_ && since_object_hit_ > 50 && grounded_ == 0) improve_landing();
 
@@ -524,7 +586,7 @@ int Vehicle::add_wheel_forces(const DriveCommand& cmd_in, const Axes& steered) {
         float c = w.ground_w + P.spring_rest_length;
 
         // Gear change squat of the front axle.
-        if (gear_ > 0 && shift_timer_ != 0 && !rear && grounded_ == 4 && c > 0.02f) c -= 0.02f;
+        if (!two_wheel_ && gear_ > 0 && shift_timer_ != 0 && !rear && grounded_ == 4 && c > 0.02f) c -= 0.02f;
 
         const bool was_loaded = w.compression != 0.0f;  // IsWheelInContact (vtable +0x214)
         if (!was_loaded) lift = std::max(lift, c);      // fresh touchdown pushes the body out of the ground
@@ -533,7 +595,7 @@ int Vehicle::add_wheel_forces(const DriveCommand& cmd_in, const Axes& steered) {
 
         bool in_contact = c > 0 || w.compression > 0;
         if (in_contact) ++contact_count;
-        else in_contact = grounded_ > 0;
+        else if (!two_wheel_) in_contact = grounded_ > 0;   // on two wheels the lifted pair gives no force
         w.contact = c > 0;
 
         const float upright = ax.up[1] * n[1];
@@ -634,7 +696,7 @@ int Vehicle::add_wheel_forces(const DriveCommand& cmd_in, const Axes& steered) {
             body_.add_torque_accel(cross(r, force));
         } else if (c == 0.0f) {
             slip_out_[i] = 0;
-            if (grounded_ > 0 && upright > g_.enable_roll_stops_threshold && !body_collided) {
+            if (!two_wheel_ && grounded_ > 0 && upright > g_.enable_roll_stops_threshold && !body_collided) {
                 // A wheel hovering just off the ground while the car rises on it: pull it down.
                 const Vec3 r = w.position - pos;
                 if (cross(omega, r)[1] > 0) body_.add_torque_accel(cross(r, {0, -50.0f, 0}));

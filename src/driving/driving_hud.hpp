@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -36,8 +37,13 @@ struct DrivingHud {
     bool smoke_available = false;
     float smoke_time = 0;          // Q-Smoke trailing emission, seconds remaining
     bool emp_selected = false;
+    const char* gadget_label = nullptr;   // set: the gadget control's label, in place of the smoke / EMP one
     int q_gadget = -1;             // EGadgetOn: the gadget tile shown beside the iris
     float q_gadget_start = 0, q_gadget_seconds = 0;   // against time_s
+    // The boost's motion blur (SWeaponManager +68): 120 when the boost fires, times 0.99 truncated each tick.
+    int boost_blur = 0;
+    // The share of the frame shown before that stays on screen: min(blur * 1.5, 96) / 128.
+    float boost_blur_strength() const { return float(std::min(int(float(boost_blur) * 1.5f), 96)) / 128.0f; }
     int bond_tokens = 0;
     int enemies_remaining = -1;   // Airstrip dispatch objective
     bool shielded = false, boosting = false;

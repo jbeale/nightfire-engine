@@ -206,6 +206,26 @@ void Renderer::draw_backdrop() {
     push_quad({(kScreenW - width) * 0.5f, 0, width, kScreenH}, 0, 1, 1, 0, {});
 }
 
+void Renderer::capture_feedback(int x, int y, int width, int height) {
+    if (!feedback_) glGenTextures(1, &feedback_);
+    glBindTexture(GL_TEXTURE_2D, feedback_);
+    glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, x, y, width, height, 0);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    bound_ = 0;
+}
+
+void Renderer::draw_feedback(float strength) {
+    if (!feedback_) return;
+    bind(feedback_);
+    const float width = canvas_width();
+    // Colours are on the GS scale: 0x80 is 1.0.
+    const auto alpha = std::uint8_t(std::clamp(strength, 0.0f, 1.0f) * 128.0f + 0.5f);
+    push_quad({(kScreenW - width) * 0.5f, 0, width, kScreenH}, 0, 1, 1, 0, {0x80, 0x80, 0x80, alpha});
+}
+
 std::pair<std::uint32_t, std::uint32_t> Renderer::texture_size(std::uint32_t hash) const {
     const Texture* t = sprites_.find(hash);
     return t ? std::make_pair(t->width, t->height) : std::make_pair(0u, 0u);

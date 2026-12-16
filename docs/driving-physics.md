@@ -50,7 +50,8 @@ registered but never read by the ported paths. Cars whose section lacks `WHEEL_R
 `0x3319D8`/`0x331A18`), but the shipped file names them `frictionCoefficients[WSurface_kPAVED]` — no match, so the
 in-ELF defaults are what runs: friction `GRASS 0.8, DIRT 0.9`, all others 1; lateral loss `GRASS 0.75, DIRT 0.9,
 ICE 0.6`, all others 1 (the file's `GRAVEL 0.9 / GRASS 0.5 / DIRT 0.5` are dead). Rigid/physical `.tun` values equal
-the ELF defaults except `BODGE_PLAYER_GRAVITY -13` (only used for a deactivated `jungle_truck`).
+the ELF defaults except `BODGE_PLAYER_GRAVITY -13`: the player car's gravity while no wheel is in contact (sub_1F7C60; every
+player car but `jungle_truck`, which keeps -34). `ESetJumpGravity` (event 190) overrides it for one flight.
 
 Read by the ported code: `GRAVITY` (sub_1F7C60), `M_LIMIT`/`AM_LIMIT` (VU0 integrator via sub_1F89E0),
 `NATURAL_ANGULAR_DAMPING` (sub_1F8088, **non-car bodies only**), `PF_SCALE`, `BUILDING_FORCE_LIMIT`,

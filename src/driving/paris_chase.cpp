@@ -284,6 +284,8 @@ void Mission::set_paris_actor(int slot, AiRole role, bool active) {
 }
 
 void Mission::start_paris_chase(DrivingCheckpoint checkpoint) {
+
+
     if (paris_chase_ || session_.kind() != PlayerKind::Car || data_.route.size() <= 644) return;
     const bool chase_opening = checkpoint == DrivingCheckpoint::ParisChase;
     // From the chase's own start in the mission's car the script runs it (paris_script.cpp). The later
@@ -418,8 +420,11 @@ void Mission::tick_paris_chase(const Vec3& previous) {
         return true;
     });
 
-    paris_two_wheel_lean_ += std::clamp((paris_two_wheels_ ? 1.0f : 0.0f) - paris_two_wheel_lean_, -3.0f * kTickDt,
-                                        3.0f * kTickDt);
+    paris_two_wheels_ = session_.player_on_two_wheels();
+    if (script_)
+        hud_.gadget_label = paris_special_weapon_ == 3 ? "~L Turbo boost"
+                          : paris_special_weapon_ == 18 ? (paris_two_wheels_ ? "Two wheels" : "~L Two wheels")
+                          : paris_special_weapon_ == 11 || paris_special_weapon_ == 14 ? nullptr : "";
     // The last good spot: upright on at least three wheels, not on the way into the river.
     const float upright = session_.vehicle().body().axes().up[1];
     if (pos[1] > -12.0f && upright > 0.72f && session_.vehicle().wheels_in_contact() >= 3) {
@@ -438,10 +443,12 @@ void Mission::tick_paris_chase(const Vec3& previous) {
         paris_rollover_time_ = 0.0f;
     }
 
-    // The bridge's authored ramps are at either end of BridgeJump2J. The
-    // intermediate deck moves, so hold the original approach line and rejoin
-    // on the opposite ramp after the scripted crossing.
-    if (!paris_bridge_crossed_ && pos[2] < -1469.0f && pos[2] > -1500.0f &&
+    // The lift bridge: a ramp up to a crest either side of an 80-unit gap, the span raised overhead. With the
+    // script the car is driven over it: the boost handed out one block before (trigger 672) is what makes the
+    // speed, a car that comes down short at the far lip is caught by the script's box there (trigger 637) and
+    // set on the far ramp at 10 units a second, one in the river likewise (597, 675, 676), and a clean landing
+    // through trigger 657 scores. Without the script (the later checkpoint starts) the crossing is staged.
+    if (!script_ && !paris_bridge_crossed_ && pos[2] < -1469.0f && pos[2] > -1500.0f &&
         std::abs(pos[0] - kBridgeLanding[0]) < 14.0f && pos[1] > -14.0f && session_.player_forward()[2] < -0.4f) {
         paris_bridge_start_ = pos;
         paris_bridge_ticks_ = 0;

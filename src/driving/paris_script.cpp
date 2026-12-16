@@ -191,6 +191,7 @@ bool Mission::paris_script_event(const ScriptEvent& event, std::string_view name
     }
     if (name == "ESetSpecialWeapon") {
         const int weapon = event.args.empty() ? -1 : event.args[0].as_int();
+        paris_special_weapon_ = weapon;
         paris_emp_available_ = weapon == kWeaponEmp;
         if (weapon == kWeaponSmoke && player_weapons_.gadget_count(GadgetKind::Smoke) == 0)
             player_weapons_.add_gadget(GadgetKind::Smoke);
@@ -201,7 +202,8 @@ bool Mission::paris_script_event(const ScriptEvent& event, std::string_view name
         return true;
     }
     if (name == "ETwoWheelsOff" || name == "ETwoWheelsOn") {
-        paris_two_wheels_ = name == "ETwoWheelsOn";
+        // 0x15DC38 / 0x15DB78: the events call the car's Enable / DisableTwoWheelStunt and hold no state.
+        session_.set_player_two_wheels(name == "ETwoWheelsOn");
         return true;
     }
     if (name == "EGadgetOn") {
@@ -335,23 +337,6 @@ bool Mission::paris_script_event(const ScriptEvent& event, std::string_view name
         return true;
     }
     return false;
-}
-
-// The car up on its right wheels. The original tips the simulated car; here the driven car stays level and
-// is drawn rolled about the line of its right wheels, and standing cars do not stop it (mission.cpp).
-std::optional<Mat4> Mission::paris_two_wheel_lift() const {
-    if (paris_two_wheel_lean_ <= 0.001f) return std::nullopt;
-    const Axes axes = session_.vehicle().body().axes();
-    const float angle = -paris_two_wheel_lean_ * 0.87f;   // 50 degrees, left side up
-    const float c = std::cos(angle), s = std::sin(angle);
-    const Vec3 k = axes.forward;
-    const Vec3 pivot = session_.player_position() + axes.right * 0.9f - axes.up * 0.6f;
-    // Rodrigues: rotation about the forward axis, as the columns of a column-major matrix.
-    const auto column = [&](const Vec3& v) { return v * c + cross(k, v) * s + k * (dot(k, v) * (1.0f - c)); };
-    const Vec3 x = column({1, 0, 0}), y = column({0, 1, 0}), z = column({0, 0, 1});
-    const Vec3 moved = x * pivot[0] + y * pivot[1] + z * pivot[2];
-    const Vec3 t = pivot - moved;
-    return Mat4{x[0], x[1], x[2], 0, y[0], y[1], y[2], 0, z[0], z[1], z[2], 0, t[0], t[1], t[2], 1};
 }
 
 // The chase's countdown is the script's timer 3; before the script starts it the full five minutes show.

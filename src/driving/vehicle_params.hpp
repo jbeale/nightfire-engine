@@ -20,6 +20,12 @@ constexpr float kTickDt = 1.0f / kTickHz;
 // kept; defaults are the initialised values in DRIVING.ELF .data.
 struct PhysicsGlobals {
     // Physics:Rigid (sub_1F6600; addresses are the float globals)
+    // The two-wheel stunt (PBondCar::TwoWheelStunt, sub_18B830): Physics:Physical statics 0x33198C..0x33199C.
+    float two_wheel_angle = 0.1f, two_wheel_scale = 1875.0f, two_wheel_limit = 1875.0f;
+    float two_wheel_opposite_scale = 0.05f, two_wheel_tensor_scale = 1.0f;
+    // BODGE_PLAYER_GRAVITY 0x3390D4: the player car's gravity while no wheel touches (sub_1F7C60). The ELF's
+    // default is GRAVITY; the shipped Rigid tuning sets -13.
+    float player_jump_gravity = -34.0f;
     float gravity = -34.0f;                    // GRAVITY 0x3390D0, world units/s^2 along Y (sub_1F7C60)
     float m_limit = 100.0f;                    // M_LIMIT 0x339108: |v| limit per axis (VU0 integrator)
     float am_limit = 10.0f;                    // AM_LIMIT 0x339104: |omega| limit per axis (rad/s)

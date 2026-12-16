@@ -2693,9 +2693,7 @@ Goal: another driving mission should run on the script without a hand-built host
 - **The two-wheel gadget.** Special weapon 18 with `EGadgetOn(1)` at trigger 678 is the two-wheel gadget,
   not missiles as first read: the rule that follows waits on the player's property "3WHEELS" (the 8-byte
   property names are also "BLOWOUT" and "EMPTY"), slows time to 0.55 while it holds, and triggers 574 and
-  680 at the arcade's end turn it off (`ETwoWheelsOff`). In the port the gadget button sets the state, the
-  car is drawn rolled 50 degrees onto its right wheels, and standing cars do not stop it. The car's own
-  physics stay level: the original tips the simulated car.
+  680 at the arcade's end turn it off (`ETwoWheelsOff`). See the section on the stunt above for how the car is tipped.
 - **The bridge.** `EFireTriggerSpeedCondition` is handled: above 50 at the ramp arms trigger 657 on the far
   side. Triggers 564 and 586, which would lose the mission for a slow car, are never enabled by any list,
   so the shipped script does not fail a short jump. The crossing itself is still the port's staged arc.
@@ -2704,6 +2702,39 @@ Goal: another driving mission should run on the script without a hand-built host
 - **Traced** from placed starts: elements 2 and 24 hold their lanes at 34 units a second; 15, 18 and 19
   stand until 15 is sent off on route 6; van 22 takes route 1 with the truck standing; the tile and the
   lean come on with the gadget and go off at trigger 680. Not traced: van 20, element 0, a full drive.
+
+### Paris Prelude: the driven bridge jump, the two-wheel stunt, the boost's blur
+
+- **Airborne gravity (all player cars).** `sub_1F7C60` gives a type-1 body (the player's car) the jump
+  gravity at 0x3390D8 while no wheel is in contact, in place of `GRAVITY` (-34). It is `BODGE_PLAYER_GRAVITY`,
+  -13 in the shipped Rigid tuning, reset at the first grounded tick after a flight (-34 for `jungle_truck`);
+  `ESetJumpGravity` (event 190, used three times in alps2) sets it for one flight. `Vehicle::use_jump_gravity`.
+  The port had -34 always, which is why no speed cleared the Paris bridge.
+- **The bridge.** A lift bridge with the span raised: a ramp to a crest at -0.3 either side of an 80-unit
+  gap. With the script the car is driven over it; the staged arc is left for the checkpoint starts that run
+  without the script. Traced from a placed start: 42 units a second (no boost) comes down in the gap and
+  is set on the far ramp at 10 by the script's own catch (trigger 637 at the lip, 597/675/676 in the river,
+  `EResetPlayerCarPos`); with the boost fired at trigger 672 the car leaves at 73, peaks 13 units up and
+  lands about 130 units past the far crest. Trigger 657 on the far ramp, armed above 50 at the ramp, is the
+  5000-point score. Not driven by hand.
+- **The gadget control** fires the special weapon the script last set (`ESetSpecialWeapon`: 11, 3, 14, 18)
+  and nothing after it sets -1 (on the ramp). It used to fire the smoke first whatever was selected, so the
+  boost never fired. The label follows.
+- **Two wheels** is the original's stunt in `Vehicle` (`PBondCar::TwoWheelStunt`, sub_18B830; statics
+  `TWO_WHEEL_*` from the Physical tuning): each tick the roll momentum is pushed by `-d * 1875` towards a
+  line `TWO_WHEEL_ANGLE` above the horizontal, opposite roll is cut to 0.05, the roll inverse inertia follows
+  `|d|`, and inside `|d| < 0.1` roll is stopped. It ends itself with no wheel down, under braking or the
+  handbrake, or below 20 units a second; the lifted wheels give no force (three gates in sub_18C1B0). The
+  gadget button and `ETwoWheelsOn` both only set the flag. `TWO_WHEEL_ANGLE` 0.1 is taken as turns (36
+  degrees), like the steering angles: read as radians the car lies at 80 degrees, where the tyre forces are
+  gated off and it slides to a stop on its side. As turns it holds 48.7 degrees on its right wheels through
+  the arcade and comes down in 0.7 s at trigger 680. The drawn lean is gone. Still the port's: standing cars
+  do not stop the car while it is up (the original narrows its box to 0.2 of its width against other cars).
+- **The boost's blur** (`RColorize::EnableMotionBlur`): a counter set to 120 when the boost fires, times 0.99
+  truncated each tick; the frame shown before stays at `min(counter * 1.5, 96) / 128` (0.75 for 46 ticks,
+  gone by 110). Plain frame feedback, no zoom, and no change to the camera's angle; off in cinematics.
+  `ui::Renderer::capture_feedback` / `draw_feedback`. Not done: the boost's forced tyre smoke
+  (`RVehicle::TriggerTurboBoostSmoke`).
 
 ### Paris Prelude: ride cars off their road (after play)
 

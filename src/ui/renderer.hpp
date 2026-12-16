@@ -65,6 +65,10 @@ public:
     // Copy the rendered game viewport before swapping, then draw it across the UI viewport.
     void capture_backdrop(int x, int y, int width, int height);
     void draw_backdrop();
+    // Frame feedback (the PS2's filtered flip with a filter alpha below opaque): the frame as it was shown is
+    // kept and drawn over the next one at `strength`, so shown = new * (1 - strength) + shown before * strength.
+    void capture_feedback(int x, int y, int width, int height);
+    void draw_feedback(float strength);
 
     // Texture size in texels, or {0,0} when missing.
     std::pair<std::uint32_t, std::uint32_t> texture_size(std::uint32_t hash) const;
@@ -81,7 +85,7 @@ private:
 
     const SpriteLibrary& sprites_;
     GLuint program_ = 0, vao_ = 0, vbo_ = 0, white_ = 0, bound_ = 0, frame_ = 0;
-    GLuint backdrop_ = 0;
+    GLuint backdrop_ = 0, feedback_ = 0;
     int frame_w_ = 0, frame_h_ = 0;
     float canvas_w_ = kScreenW;
     bool pillarbox_ = false;

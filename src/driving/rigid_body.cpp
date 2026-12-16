@@ -77,6 +77,12 @@ void RigidBody::set_orientation(const Axes& a) {
     refresh();
 }
 
+void RigidBody::set_roll_inertia_scale(float scale) {
+    inv_i_ = inverse_inertia(mass_, half_extents_);
+    inv_i_[2] *= scale;
+    omega_ = inv_inertia_world(l_);
+}
+
 Vec3 RigidBody::inv_inertia_world(const Vec3& v) const {
     return axes_.to_world(vscale(axes_.to_local(v), inv_i_));
 }

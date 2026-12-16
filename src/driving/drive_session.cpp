@@ -376,6 +376,7 @@ DriveSession::DriveSession(DrivingLevel& level, const std::string& car)
         if (island_truck)
             handling = {.speed_limit = 36.0f, .wall_slide = true, .require_ground = true, .soft_launch = true};
         vehicle_ = std::make_unique<Vehicle>(params, globals, half, handling);
+        vehicle_->use_jump_gravity(island_truck ? globals.gravity : globals.player_jump_gravity);
     }
     const float top_speed = params.gear_limit[5] > 0 ? params.gear_limit[5] : 60.0f;
     if (kind_ == PlayerKind::Sub) sub_ = std::make_unique<Submarine>(params, top_speed);
@@ -590,11 +591,20 @@ void DriveSession::set_player_damage(float grip_front, float grip_rear, float dr
     if (kind_ == PlayerKind::Car) vehicle_->set_damage_state(grip_front, grip_rear, drag);
 }
 
-void DriveSession::trigger_player_boost() {
-    if (kind_ == PlayerKind::Car) vehicle_->enable_rocket_boost();
-    else if (kind_ == PlayerKind::Sub) sub_->set_boost(3.0f);
+void DriveSession::set_player_two_wheels(bool on) {
+    if (kind_ != PlayerKind::Car) return;
+    if (on) vehicle_->enable_two_wheel_stunt();
+    else vehicle_->disable_two_wheel_stunt();
+}
+
+bool DriveSession::player_on_two_wheels() const { return kind_ == PlayerKind::Car && vehicle_->in_two_wheel_mode(); }
+
+bool DriveSession::trigger_player_boost() {
+    if (kind_ == PlayerKind::Car) return vehicle_->enable_rocket_boost();
+    if (kind_ == PlayerKind::Sub) sub_->set_boost(3.0f);
     else if (kind_ == PlayerKind::Fly) fly_->set_boost(3.0f);
     else sled_->set_boost(3.0f);
+    return true;
 }
 
 void DriveSession::hit_track_props(const Vec3& from, const Vec3& to) {

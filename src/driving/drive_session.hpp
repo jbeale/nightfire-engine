@@ -64,7 +64,11 @@ public:
     Snowmobile& sled();
     // Battle damage (car only) + rocket boost (all kinds).
     void set_player_damage(float grip_front, float grip_rear, float drag);
-    void trigger_player_boost();
+    bool trigger_player_boost();   // false when the car's boost is still in its first phase
+    // The player car's two-wheel stunt (PBondCar::Enable/DisableTwoWheelStunt).
+    void set_player_two_wheels(bool on);
+    void set_player_jump_gravity(float gravity) { if (vehicle_) vehicle_->set_jump_gravity(gravity); }
+    bool player_on_two_wheels() const;
 
     const Vehicle& vehicle() const { return *vehicle_; }  // valid for Car kind
     Vehicle& vehicle() { return *vehicle_; }

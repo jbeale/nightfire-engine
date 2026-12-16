@@ -75,6 +75,10 @@ public:
     void set_angular_momentum(const Vec3& l);
     void add_angular_momentum(const Vec3& dl);
 
+    // The roll (local Z) inverse inertia as a share of the box's own (sub_18CEF8 at 0x18CFE4 recomputes the
+    // inverse inertia with sub_210938 and scales its Z for the two-wheel stunt). 1 restores it.
+    void set_roll_inertia_scale(float scale);
+
     // World inverse inertia applied to a world vector.
     Vec3 inv_inertia_world(const Vec3& v) const;
 

@@ -164,6 +164,11 @@ void Mission::event(const ScriptEvent& event, bool) {
         }
     if (taken) return;
     if (paris_chase_ && paris_script_event(event, name)) return;
+    if (name == "ESetJumpGravity") {
+        // Event 190 (0x158050): the float becomes the player car's airborne gravity until it next lands.
+        if (!event.args.empty()) session_.set_player_jump_gravity(event.args[0].as_float());
+        return;
+    }
     // The extraction and the finale on the lake (stage 11, on timers 5 and 2).
     if (name == "EForceCarStop" || name == "EEndCarStop") {
         script_car_stop_ = name == "EForceCarStop";

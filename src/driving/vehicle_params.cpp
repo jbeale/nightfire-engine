@@ -22,6 +22,7 @@ PhysicsGlobals PhysicsGlobals::defaults() {
 PhysicsGlobals PhysicsGlobals::load(const Attributes& rigid, const Attributes& physical) {
     PhysicsGlobals g = defaults();
     g.gravity = rigid.get_float("GRAVITY", g.gravity);
+    g.player_jump_gravity = rigid.get_float("BODGE_PLAYER_GRAVITY", g.gravity);
     g.m_limit = rigid.get_float("M_LIMIT", g.m_limit);
     g.am_limit = rigid.get_float("AM_LIMIT", g.am_limit);
     g.natural_angular_damping = rigid.get_float("NATURAL_ANGULAR_DAMPING", g.natural_angular_damping);
@@ -36,6 +37,11 @@ PhysicsGlobals PhysicsGlobals::load(const Attributes& rigid, const Attributes& p
     g.min_button_value = physical.get_float("MIN_BUTTON_VALUE", g.min_button_value);
     g.wheel_spin_extra_rpm = physical.get_float("WHEEL_SPIN_EXTRA_RPM", g.wheel_spin_extra_rpm);
     g.max_wheel_spin_rate = physical.get_float("MAX_WHEEL_SPIN_RATE", g.max_wheel_spin_rate);
+    g.two_wheel_angle = physical.get_float("TWO_WHEEL_ANGLE", g.two_wheel_angle);
+    g.two_wheel_scale = physical.get_float("TWO_WHEEL_SCALE", g.two_wheel_scale);
+    g.two_wheel_limit = physical.get_float("TWO_WHEEL_LIMIT", g.two_wheel_limit);
+    g.two_wheel_opposite_scale = physical.get_float("TWO_WHEEL_OPPOSITE_SCALE", g.two_wheel_opposite_scale);
+    g.two_wheel_tensor_scale = physical.get_float("TWO_WHEEL_TENSOR_SCALE", g.two_wheel_tensor_scale);
     return g;
 }
 

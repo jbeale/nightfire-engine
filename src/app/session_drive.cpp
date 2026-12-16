@@ -286,6 +286,7 @@ struct DriveSessionApp::Impl {
     std::unique_ptr<driving_app::Mission> mission;
     std::unique_ptr<driving_app::SceneRenderer> renderer;
     std::unique_ptr<PostFx> postfx;   // enhanced lighting (AppConfig::enhanced_lighting), else null
+    bool boost_feedback = false;      // a frame is held for the boost's motion blur
     std::optional<driving_app::SceneRenderer::Handle> sea_plane;   // opaque sea under the island's flight levels
     float object_sun = 1.0f;          // underwater: smoothed sunlight share at the player (caustics on moving objects)
     bool vehicle_reflections = false; // the player's car has paint / glass finishes to reflect in
@@ -2069,7 +2070,10 @@ struct DriveSessionApp::Impl {
             const auto alpha = static_cast<std::uint8_t>((dim ? 0.45f : 1.0f) * fade * ease * 128.0f);
             ui.draw(kDriveGadgetAtlas, {x, y, 71, 49}, {91, tile_y[std::min(hud.q_gadget, 4)], 71, 49}, {128, 128, 128, alpha});
         }
-        if (hud.emp_selected || hud.smoke_available || hud.smoke_time > 0.0f) {
+        if (hud.gadget_label) {
+            style.align = ui::Align::Right;
+            if (*hud.gadget_label) text.draw(320.0f + ui.canvas_width() * 0.5f - 30.0f, 415, hud.gadget_label, style);
+        } else if (hud.emp_selected || hud.smoke_available || hud.smoke_time > 0.0f) {
             style.align = ui::Align::Right;
             const float right = 320.0f + ui.canvas_width() * 0.5f;
             const char* label = hud.emp_selected ? (hud.gadget_emp > 0 ? "~L EMP" : "EMP recharging")
@@ -2432,9 +2436,7 @@ struct DriveSessionApp::Impl {
             if (mission->island_flight() && mission->island_finale_cinematic())
                 if (const auto pose = mission->island_finale_player_pose()) renderer->draw(body_handle, vp, *pose);
         } else if (!mission->descent_hide_player()) {
-            const auto lift = mission->paris_two_wheel_lift();
-            renderer->draw(riding ? gunner_body_handle : body_handle, vp,
-                           lift ? mul(*lift, mission->session().body_matrix()) : mission->session().body_matrix(),
+            renderer->draw(riding ? gunner_body_handle : body_handle, vp, mission->session().body_matrix(),
                            true, riding ? 0.92f : 0.0f);
             for (std::size_t i = 0; i < sub_part_handles.size(); ++i)
                 renderer->draw(sub_part_handles[i], vp, mission->session().sub_part_matrix(i));
@@ -2677,11 +2679,7 @@ struct DriveSessionApp::Impl {
             }
         }
         if (!paris_intro && !mission->island_finale())
-            for (int i = 0; i < 4; ++i) {
-                const auto lift = mission->paris_two_wheel_lift();
-                const Mat4 wheel = mission->session().wheel_matrix(i);
-                renderer->draw(wheel_handles[i], vp, lift ? mul(*lift, wheel) : wheel);
-            }
+            for (int i = 0; i < 4; ++i) renderer->draw(wheel_handles[i], vp, mission->session().wheel_matrix(i));
         for (std::size_t i = 0; i < mission->ai().size() && i < ai_handles.size(); ++i) {
             const driving_app::AiCar& a = mission->ai()[i];
             if (paris_intro) {
@@ -2862,6 +2860,18 @@ struct DriveSessionApp::Impl {
         gl::set_alpha_to_coverage(false);
         if (postfx) postfx->end({gv.x, gl_y, gv.w, gv.h});
         const driving_app::DrivingHud& hud = mission->hud();
+        // The boost's motion blur (RColorize::EnableMotionBlur): trails, with no zoom. Off in cinematics.
+        const bool cinematic = paris_intro || paris_scene || vanquish_scene || descent_scene ||
+                               mission->island_finale_cinematic();
+        if (const float blur = cinematic ? 0.0f : hud.boost_blur_strength(); blur > 0.0f) {
+            ui.begin(w, h, false);
+            if (boost_feedback) ui.draw_feedback(blur);
+            ui.end();
+            ui.capture_feedback(gv.x, gl_y, gv.w, gv.h);
+            boost_feedback = true;
+        } else {
+            boost_feedback = false;
+        }
         ui.begin(w, h, false);
         ui::select_prompts(0, InputContext::Driving);
         ui::TextStyle style;

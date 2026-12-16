@@ -130,7 +130,6 @@ public:
     const AlpineEscape* alpine() const { return alpine_.get(); }
     AlpineEscape* alpine() { return alpine_.get(); }
     // The lift of the player's car onto two wheels, as a world transform for its body and wheels.
-    std::optional<Mat4> paris_two_wheel_lift() const;
     const ParisIntro* paris_intro() const { return paris_intro_.get(); }
     const MissionData& data() const { return data_; }
     const RoadNetwork& road() const { return road_; }
@@ -366,7 +365,7 @@ private:
     float paris_rollover_time_ = 0.0f;
     // The two-wheel gadget (special weapon 18, handed out before the alley): ready, on, and how far over.
     bool paris_two_wheels_ready_ = false, paris_two_wheels_ = false;
-    float paris_two_wheel_lean_ = 0.0f;
+    int paris_special_weapon_ = -1;   // the script's ESetSpecialWeapon: what the gadget control fires
     std::vector<TaggedRoute> paris_routes_;
     void paris_order(AiCar& actor, int command, int target);
     float paris_order_speed(const AiCar& actor, float base) const;

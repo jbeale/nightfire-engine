@@ -74,6 +74,18 @@ public:
     float brake() const { return brake_; }
     float steer() const { return steer_; }          // slewed steering, -1..1
     int boost_ticks_left() const { return boost_timer_; }
+    // PBondCar::EnableTwoWheelStunt (sub_18B820) sets the flag and nothing else; the stunt itself
+    // (sub_18B830, each tick) rolls the car and ends on its own when no wheel touches, under braking or the
+    // handbrake, or below 20 units a second. DisableTwoWheelStunt is sub_18BB00.
+    // The player car falls under its own gravity while airborne (sub_1F7C60: body type 1 with no wheel in
+    // contact takes the jump gravity at 0x3390D8 in place of GRAVITY). `landing` is what the jump gravity
+    // goes back to at the first grounded tick after a flight: BODGE_PLAYER_GRAVITY, or GRAVITY for the
+    // island truck. ESetJumpGravity (event 190) sets it for the next flight only.
+    void use_jump_gravity(float landing) { jump_gravity_on_ = true; jump_gravity_ = jump_gravity_landing_ = landing; }
+    void set_jump_gravity(float gravity) { jump_gravity_ = gravity; }
+    void enable_two_wheel_stunt() { two_wheel_ = true; }
+    void disable_two_wheel_stunt();
+    bool in_two_wheel_mode() const { return two_wheel_; }
     // Battle-damage handling for the mission layer (PBondCar_ApplyDamage/IsTyreShredded
     // effects on the tyre model): axle grip scales (blown tyres) and rolling drag (body
     // damage). Defaults are neutral: behaviour without set_damage_state() is unchanged.
@@ -148,6 +160,12 @@ private:
     float rpm_ = 0;
     float skid_wheelspin_ = 0;  // a1+568
     int boost_timer_ = 0;       // a1+660
+    bool jump_gravity_on_ = false, was_airborne_ = false;   // a1+1112
+    float jump_gravity_ = 0, jump_gravity_landing_ = 0;
+    bool two_wheel_ = false;            // a1+690
+    bool two_wheel_restore_ = false;    // a1+691: put the roll inertia back
+    float two_wheel_inertia_ = 1.0f;    // a1+692: roll inverse-inertia scale
+    void two_wheel_stunt();
     bool collided_ = false;     // rec+1277
     int since_object_hit_ = 0;  // rec+1246, only object contacts (not ported) reset it
     std::array<float, 4> slip_out_{};
